@@ -410,6 +410,18 @@ The separate `reopen` process restored the greedy turns at positions
 40 and 2,058 with zero prefix forwards and matched all eight subsequent
 tokens and the terminal full row for each.
 
+A follow-up FP8 experiment fused expert selection and weight dequantization
+with Torch Inductor. It kept the reference cuBLAS projections. On the same
+five warmed prompts, the median streamed rate moved from 26.71 to 26.81
+tokens/s, and throughput including the turn boundary from 26.43 to 26.49.
+All five token sequences and terminal rows matched the baseline. The frozen
+67- and 2,055-token frontiers and the cold-interrupt probes also passed.
+The measured difference fell within the variation across the prompts,
+so the reference profile keeps the original implementation. The experiment
+and exact commands are in `vllm-reference-weight.mZlxnW/qualify.sh` under
+the same GPU work directory. Its experimental `reference_experts.py`
+has SHA-256 `457bb458ac7455fd1c830b70cf2b8fc4728718916ada45aad09e9aef89a385af`.
+
 ### Two durable futures in the same store
 
 With the engine at `cf408ba7d`, each reference profile forked the same
