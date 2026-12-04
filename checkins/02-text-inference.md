@@ -80,3 +80,18 @@ experimental logit comparison still failed at 2.96875 maximum and 0.530814
 RMS. The baseline and diagnostic results are in `trace.json`, `result.json`
 and their counterparts in `hc-match/`. The independent acceptance limits
 apply to the complete logits.
+
+The first GDN's input projection packs the query, key, value and output
+gate weights into one matrix. Independent Torch reproduced all 823,296
+projection elements using the packed matrix. Issuing the projections
+separately changed 364 elements. With the same query, key, value and
+decay/gate inputs, the independent Torch chunk and recurrent solvers each
+differed from the vLLM GDN core output by 0.00073242 maximum. The final
+projection was exact given the same input. The recorded `measure.py`,
+`stages.json` and `projection-rounding.json` are in
+`vllm-gdn-comparison.ryAJBH` on the same host.
+
+Matching projection packing, convolution and gate precision in the Torch
+diagnostic reduced the 67-token full-logit error to 2.83594 maximum and
+0.47823 RMS. Four of the top five tokens matched. This run is in
+`vllm-torch-layer.jfcdOz/hc-gdn-match/result.json`.
