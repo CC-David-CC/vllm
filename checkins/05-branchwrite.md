@@ -39,11 +39,10 @@ On FP8, the eight-token warm fork took 0.315 s to generate, followed by
 0.369 s to prepare its checkpoint for publication. The serialized native
 state at that boundary was 136,805,408 bytes, plus the full FP32 logit row.
 The warm HTTP request also transferred two full logit rows to the driver.
-At the pinned PCC revision the coordinator recognizes a resident source by
-its concrete Strata image type. It reloads the vLLM source from the shared
-pool on this route. Reusing the vLLM GPU image across HTTP requests remains
-open. Check-in 04 measures sustained decode from resident prompts over
-longer turns.
+At that PCC revision the coordinator recognized a resident source by its
+concrete Strata image type and reloaded vLLM sources from the shared pool.
+Check-in 04 measures sustained decode from resident prompts over longer
+turns.
 
 ## Reproduction
 
@@ -69,6 +68,32 @@ key. Start the service with the same PCC and vLLM import paths.
 ```bash
 bash env.sh tools/pcc/serve_text.py --model /mnt/fast_cache/models/Qwen4-35B-A3B-FP8 \
     --capacity 512 --store /path/to/store --port 8765 --trust-remote-code
+```
+
+## Resident source reuse
+
+With vLLM `0c5eb2f4e` and PCC `607015d69`, the coordinator recognizes
+the vLLM worker's resident image type. The same BranchWrite client repeated
+the workflow for FP8 and BF16 with capacity 2,071 and speculation off.
+For each checkpoint the client created a 67-token and a 2,055-token snapshot
+through the authenticated HTTP API. All 248,320 persisted FP32 logits at
+each boundary matched the independent Torch bytes.
+
+| Eight-token continuation | Model forwards | Prefix forwards | Full logit rows exported |
+| --- | ---: | ---: | ---: |
+| Fork on the live worker | 8 | 0 | 1 (turn end) |
+| Reopen the source after server restart | 8 | 0 | 2 (restore and turn end) |
+
+Both precisions reproduced the final digests in the table above. Each
+cancelled stream left its source head intact. The two runs and their
+`result.json` receipts are under `vllm-branchwrite-resident.iR19y3` in
+the same work directory on `llm-60`. To repeat in the pinned environment,
+use a fresh output directory, the official checkpoint and the corresponding
+independent Torch fixture directories from check-in 02.
+
+```bash
+python tools/pcc/branchwrite_text_probe.py "$OUT" --model "$MODEL" \
+    --reference-fixtures "$SHORT_FIXTURE" "$LONG_FIXTURE"
 ```
 
 ## Open scope

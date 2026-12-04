@@ -448,6 +448,45 @@ worker in that directory, and `profile.json` preserve the probe and
 results. The run used MTP off, FP8 weights, a short resident prompt and
 one forced output token per step.
 
+### Single-token residual mixing
+
+Commit `45f06548e` also records the reference residual mixer's one-token
+operations in CUDA graphs. The 80 decoder mixers keep the same BF16
+rounding and cuBLAS projections. Longer inputs use the existing eager
+operations. During engine startup, available KV memory moved from 27.22
+to 27.21 GiB for FP8 and from 16.35 to 16.33 GiB for BF16.
+
+| MTP-off reference measurement | Before, tokens/s | After, tokens/s |
+| --- | ---: | ---: |
+| FP8, warmed 12-token turn including the final row | 25.08 | 27.06 |
+| BF16, same 12-token turn | 25.27 | 32.90 |
+| FP8, median streamed decode on five natural prompts | 26.71 | 28.80 |
+| FP8, same five turns including boundary work | 26.43 | 28.57 |
+
+All five FP8 token sequences and terminal rows matched their baseline
+digests. At 67 and 2,055 positions both precisions reproduced the frozen
+independent Torch frontiers. At the interrupted 2,058-position boundary
+each fresh worker restored the frontier without any prefix forward and
+matched the next five tokens and the final row.
+
+On `llm-60`, `vllm-reference-mix.FDCZHp/run.sh` under the same work
+directory runs both profiles through `native_turn_probe.py` and FP8
+through `turn_benchmark.py`. The timing prototype's
+`reference_arithmetic.py` has SHA-256
+`5afcfb1f6184ea37a54898a6479372b61057d4ce145ec7bbd230094949cb68df`.
+The committed version adds type declarations and checks that the MoE graph
+exists before replay. Check-in 05 records the HTTP qualification.
+
+The committed worker at `0c5eb2f4e` repeated all five FP8 prompts. Median
+streamed decode was 28.78 tokens/s (28.73–28.92 across prompts), up 7.7%
+from 26.71. Including the turn boundary, the median was 28.53 tokens/s.
+All five output sequences and final logit rows matched the previous
+reference worker byte for byte. A fresh worker reopened the interrupted
+turns at 40 and 2,058 tokens with zero prefix forwards. At each boundary
+the restored row, the next eight tokens and their final row matched. The
+run used `release-speed.sh` under
+`vllm-branchwrite-resident.iR19y3` on the same host.
+
 ### Two durable futures in the same store
 
 With the engine at `cf408ba7d`, each reference profile forked the same
