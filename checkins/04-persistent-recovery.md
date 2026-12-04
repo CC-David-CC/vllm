@@ -290,3 +290,81 @@ reopened in 0.385 s (FP8) and 0.393 s (BF16) with zero prefix forwards.
 The next five tokens required five forwards and one full-row export.
 The six-pair median rates including the boundary were 9.75 to 11.22
 tokens/s (FP8) and 13.54 to 16.63 tokens/s (BF16).
+
+### Experimental Blackwell FP8 turns
+
+On the RTX PRO 6000, `execution_profile="experimental-blackwell-fp8"`
+selects the official FP8 weights, GPU PLE, an E4M3 indexer, stable Torch
+block selection, NVFP4 attention KV and vLLM's compiled decode. MTP is
+off. The profile uses FlashInfer 0.7.6's CAKE attention kernel and
+DeepGEMM with E8M0 scales. The named profile and compilation settings
+are bound to the saved state. The default is the independent-Torch
+reference profile from check-in 02.
+
+The first SM120 load failed at the fork's NVFP4 capability check.
+Commit `f16ae05d7` dispatches to the installed CAKE kernel on compatible
+Blackwell hardware. Its GPU kernel test passed against the existing
+dequantized-page reference at the existing tolerance. Using the reference
+profile's FP32 scale setting with automatic DeepGEMM then failed during
+expert warmup. The experimental profile requires E8M0 scales at startup.
+
+Run the following from the qualified environment on `llm-60`. Capture,
+reopen and ordinary vLLM generation each get a fresh process. The
+engine and timing probe are at `cfe072fa0`.
+
+```bash
+export VLLM_USE_DEEP_GEMM_E8M0=1
+model=/mnt/fast_cache/models/Qwen4-35B-A3B-FP8
+trial=$(mktemp -d)
+for stage in capture reopen public; do
+    .venv/bin/python tools/pcc/turn_benchmark.py "$stage" "$trial" \
+        --model "$model" --profile experimental-blackwell-fp8
+done
+```
+
+On the 67- and 2,055-token qualification fixtures, every saved frontier
+and all eight subsequent rows matched across processes. Each of the
+nine rows also matched standalone `LLM.generate` across all 248,320
+logits. The restore performed zero prefix forwards in both cases.
+The evidence directory is
+`/mnt/fast_cache/work/pcc-qwen4-integration/vllm-fast-turn-stable.63ziXh`.
+The `quality-67` and `quality-2055` subdirectories contain the full
+rows, process IDs, continuation positions and public hashes. For the
+in-process branching API, `release` contains the five timed turns and
+the separate interruptions after 17 generated tokens and after three
+generated tokens past the 2,055-token prefix.
+
+One warmup preceded five timed greedy turns. They emitted 77, 394, 33,
+512 and 90 tokens. Median streamed decode was **139.95 tokens/s**
+(138.94–141.38). Including controller setup from an already resident
+prompt and the final full-row export, the median was **124.01 tokens/s**.
+Sealing took a median 60 ms from last token delivery to return. The
+timer ends before an explicit branch save. Each turn exported one row
+and consumed exactly as many new positions as it emitted tokens.
+
+The ordinary vLLM scheduler on the same fork, GPU, profile, prompts and
+stopping rules delivered a median **169.07 tokens/s**. All five output
+sequences matched. The PCC turn path delivered 82.8% of that decode
+rate. Its fresh process reopened the interrupted 40- and 2,058-position
+branches in 0.358 and 0.336 s with zero prefix forwards. Both matched the
+uninterrupted generation after eight more tokens, including the full
+logit row.
+
+The independent Torch prefill comparison failed at both lengths. With
+E8M0 expert scales and NVFP4 KV rounding applied in Torch, the maximum
+and RMS differences were 2.67969 and 0.50709 at 67 tokens and 3.00000
+and 0.50864 at 2,055. The frozen limits are 0.05 and 0.005. Both
+implementations chose the same next token at each frontier. Full
+reports are in `quality-{67,2055}/independent/comparison.json`. This
+profile has passed the listed disk and continuation checks. Independent
+numerical qualification and the MTP and multi-client tests remain open.
+
+The comparison used the Torch probe at `4a5d5a05b`. Its two reference
+unit tests passed. On the existing reference-profile FP8 67-token state
+it reproduced the frozen frontier with zero numerical error. To run the
+optimized comparison, use the capture command from check-in 02 with
+`--cuda-graphs --engram gpu --indexer-dtype fp8 --cache-dtype nvfp4
+--indexer-topk torch --moe-backend auto`, set
+`VLLM_USE_DEEP_GEMM_E8M0=1` and omit `--reference-arithmetic`. Run the
+same Torch command against that capture. The GPU run directory contains
+the exact command sequence in `qualify.sh` and `torch-qualify.sh`.
