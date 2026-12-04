@@ -44,6 +44,7 @@ def profile(runner):
     vllm_config = runner.vllm_config
     model = Path(vllm_config.model_config.model).resolve()
     engram = vllm_config.engram_config
+    mm = vllm_config.model_config.multimodal_config
     return {
         "version": importlib.metadata.version("vllm"),
         "torch": str(torch.__version__),
@@ -69,7 +70,13 @@ def profile(runner):
             "gdn_prefill_backend", "auto"
         ),
         **(
-            {"qwen4_reference_arithmetic": "exact-shape-v1"}
+            {
+                "qwen4_reference_arithmetic": (
+                    "exact-shape-image-rope-v1"
+                    if mm is not None and not mm.language_model_only
+                    else "exact-shape-v1"
+                )
+            }
             if vllm_config.additional_config.get("qwen4_reference_arithmetic")
             else {}
         ),
