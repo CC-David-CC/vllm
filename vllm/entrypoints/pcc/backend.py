@@ -46,6 +46,7 @@ class PCCBackend:
     """Own one private vLLM engine. PCC owns history, access and publication."""
 
     vocab_size = VOCAB_SIZE
+    resident_image_type = _ResidentImage  # unref: ignore[unused-attribute]
 
     def __init__(
         self,

@@ -23,7 +23,7 @@ from branchwrite.cow_client import (
 
 
 @contextmanager
-def service(directory, model, key, stage, port=0):
+def service(directory, model, key, stage, capacity, port=0):
     log = directory / (stage + ".log")
     args = [
         sys.executable,
@@ -33,7 +33,7 @@ def service(directory, model, key, stage, port=0):
         "--store",
         str(directory / "store"),
         "--capacity",
-        "512",
+        str(capacity),
         "--port",
         str(port),
         "--trust-remote-code",
@@ -80,16 +80,43 @@ def frontier(store, snapshot):
     return hashlib.sha256(row).hexdigest()
 
 
+def check_torch_fixture(client, store, fixture):
+    from safetensors import safe_open
+
+    from vllm.entrypoints.pcc.checkpoint import read_manifest
+
+    expected = json.loads((fixture / "reference/comparison.json").read_text())
+    with safe_open(fixture / "state.safetensors", framework="pt") as state:
+        tokens = read_manifest(state)["prefix"]
+    size = len(tokens)
+    assert expected["passed"] and expected["prefix_length"] == size
+    name = f"torch-{size}"
+    body = dict(branch=name, operation_id=name, token_ids=tokens, stream=False)
+    response = client.transport.request(
+        "POST", "/cow/create", json.dumps(body).encode()
+    )
+    result = response.json_value
+    assert result["answer"]["counter_deltas"]["forward_tokens"] == size
+    digest = frontier(store, result["receipt"]["snapshot"])
+    assert digest == expected["torch_sha256"]
+    return size, digest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--reference-fixtures", nargs=2, type=Path)
     args = parser.parse_args()
     directory = args.directory.resolve()
     directory.mkdir(mode=0o700)
     journal = OperationJournal(directory / "client")
     key = secrets.token_urlsafe(32)
-    with service(directory, args.model, key, "capture") as (ready, capture_pid):
+    capacity = 2071 if args.reference_fixtures else 512
+    with service(directory, args.model, key, "capture", capacity) as (
+        ready,
+        capture_pid,
+    ):
         port = ready["address"][1]
         url = f"http://127.0.0.1:{port}"
         identities = (ready["model_contract_id"], ready["execution_profile_id"])
@@ -114,6 +141,12 @@ def main():
         else:
             raise AssertionError("Mismatched model identity was accepted")
 
+        torch_rows = dict(
+            check_torch_fixture(client, directory / "store", fixture)
+            for fixture in args.reference_fixtures or ()
+        )
+        if args.reference_fixtures:
+            assert set(torch_rows) == {67, 2055}
         ns = client.create_namespace("Text restart test", "namespace")["namespace_id"]
         root = client.prepare(
             "root", ns, "Count from one to one hundred in words.", "prepare"
@@ -123,6 +156,7 @@ def main():
         assert first.provisional_text and len(first.answer["tokens"]) == 4
         fork = client.fork(source.name, source.tip, "fork", "save-fork")
         warm = client.continue_(fork.name, fork.revision, "warm", 8)
+        assert warm.answer["counter_deltas"]["frontier_rows_exported"] == 1
         expected_row = frontier(directory / "store", warm.receipt.snapshot)
 
         cancellation = []
@@ -140,7 +174,10 @@ def main():
             raise AssertionError("Cancelled stream published")
         assert client.head(source.name) == source
 
-    with service(directory, args.model, key, "reopen", port) as (reopened, reopen_pid):
+    with service(directory, args.model, key, "reopen", capacity, port) as (
+        reopened,
+        reopen_pid,
+    ):
         assert reopened == ready and reopen_pid != capture_pid
         client = CowClient.http(url, **options)
         assert client.head(source.name) == source
@@ -150,6 +187,7 @@ def main():
             and len(cold.answer["tokens"]) == 8
         )
         assert cold.answer["counter_deltas"]["forward_tokens"] == 8
+        assert cold.answer["counter_deltas"]["frontier_rows_exported"] == 2
         assert frontier(directory / "store", cold.receipt.snapshot) == expected_row
         assert client.head(fork.name) == warm.receipt.branch
         report = dict(
@@ -163,6 +201,8 @@ def main():
             text=cold.answer["text"],
             full_row_sha256=expected_row,
             cold_counters=cold.answer["counter_deltas"],
+            warm_counters=warm.answer["counter_deltas"],
+            torch_rows=torch_rows,
             prefix_forwards=0,
         )
         (directory / "result.json").write_text(json.dumps(report, indent=2) + "\n")
