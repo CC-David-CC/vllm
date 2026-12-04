@@ -1,0 +1,300 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""vLLM numerical backend for PCC's canonical BranchingModel."""
+
+import hashlib
+import json
+import queue
+import struct
+import tempfile
+import threading
+import weakref
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+import vllm
+from vllm import LLM
+
+from .checkpoint import VOCAB_SIZE, canonical_json, sha256_file
+from .worker import PCCWorker
+
+
+def _identity(fields):
+    return hashlib.sha256(canonical_json(fields).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class _ResidentImage:
+    identity: bytes
+    handle: str
+    history: tuple
+    frontier: tuple
+    page_bytes: int
+
+    def __len__(self):
+        return self.page_bytes + len(self.frontier) * 4 + len(self.history) * 4
+
+
+@dataclass
+class _Lease:
+    image: _ResidentImage | None = None
+
+
+class PCCBackend:
+    """Own one private vLLM engine. PCC owns history, access and publication."""
+
+    vocab_size = VOCAB_SIZE
+
+    def __init__(self, model: Path, capacity: int, *, trust_remote_code: bool = False):
+        from context_time_travel.execution_receipt import DIRECT_RESUME_CONTRACT
+
+        if type(capacity) is not int or capacity <= 0:
+            raise ValueError("PCC capacity must be positive")
+        model = Path(model).resolve(strict=True)
+        config = json.loads((model / "config.json").read_text())
+        self._text = config["text_config"]
+        self._capacity = capacity
+        index = json.loads((model / "model.safetensors.index.json").read_text())
+        weights = {
+            name: sha256_file(model / name)
+            for name in sorted(set(index["weight_map"].values()))
+        }
+        fp8 = "quantization_config" in config
+        self._engine = LLM(
+            model=str(model),
+            trust_remote_code=trust_remote_code,
+            language_model_only=True,
+            max_model_len=capacity,
+            max_num_seqs=1,
+            max_num_batched_tokens=capacity,
+            enable_prefix_caching=False,
+            enable_extensible_kv_cache=False,
+            gpu_memory_utilization=0.88,
+            enforce_eager=True,
+            enable_flashinfer_autotune=False,
+            moe_backend="triton",
+            gdn_prefill_backend="triton",
+            sparse_indexer_topk_backend="torch",
+            kv_cache_dtype="auto",
+            attention_config={"indexer_kv_dtype": "fp8" if fp8 else "auto"},
+            engram_config={"disk_offload": not fp8, "cpu_offload": False},
+            additional_config={"qwen4_reference_arithmetic": True},
+            worker_extension_cls=f"{PCCWorker.__module__}.{PCCWorker.__qualname__}",
+        )
+        self._lock = threading.RLock()
+        self._drops: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._handles: weakref.WeakValueDictionary[str, _ResidentImage] = (
+            weakref.WeakValueDictionary()
+        )
+        self._closed = False
+        try:
+            self.native_pid, worker = self._rpc(PCCWorker.pcc_open)
+            from tiktoken import Encoding
+
+            encoding = getattr(self._engine.get_tokenizer(), "model", None)
+            if not isinstance(encoding, Encoding):
+                raise ValueError("PCC requires the official Qwen4 tiktoken vocabulary")
+            self._decode_token = encoding.decode_single_token_bytes
+            generation = json.loads((model / "generation_config.json").read_text())
+            self._eos = generation.get("eos_token_id", self._text["eos_token_id"])
+            if isinstance(self._eos, int):
+                self._eos = [self._eos]
+            weight_id = _identity(weights)
+            model_id = _identity(
+                {"weights": weight_id, "files": worker["model_manifest"]}
+            )
+            runtime = Path(vllm.__file__).parent
+            closure = {
+                str(file.relative_to(runtime)): sha256_file(file)
+                for file in sorted(runtime.rglob("*"))
+                if file.is_file() and file.suffix in (".py", ".so")
+            }
+            exec_config = {
+                "capacity": capacity,
+                "prefill_chunk": capacity,
+                "resume_contract": DIRECT_RESUME_CONTRACT,
+                "prefill_operator": "layer-prefill",
+                "speculative_depth": 0,
+                "eos_tokens": self._eos,
+            }
+            execution_id = _identity(
+                {
+                    "model": model_id,
+                    "runtime": _identity(closure),
+                    "worker": worker,
+                    "execution": exec_config,
+                }
+            )
+            self.profile = {
+                "backend": "vllm",
+                "model_path": str(model),
+                "model_weights_sha256": weight_id,
+                "model_contract_id": model_id,
+                "execution_profile_id": execution_id,
+                "execution": exec_config,
+            }
+            self._tokenizer_id = _identity(worker["model_manifest"])
+        except BaseException:
+            self.close()
+            raise
+
+    def _rpc(self, method, *args):
+        (result,) = self._engine.collective_rpc(method.__name__, args=args)
+        return result
+
+    def _drain(self):
+        pending = []
+        while True:
+            try:
+                pending.append(self._drops.get_nowait())
+            except queue.Empty:
+                break
+        if pending:
+            try:
+                self._rpc(PCCWorker.pcc_drop, pending)
+            except BaseException:
+                for handle in pending:
+                    self._drops.put(handle)
+                raise
+
+    def _image(self, result, history):
+        raw = result["frontier"]
+        if len(raw) != self.vocab_size * 4 or result["count"] != len(history):
+            raise ValueError("Incomplete vLLM consumed frontier")
+        handle = result["handle"]
+        image = _ResidentImage(
+            bytes.fromhex(handle),
+            handle,
+            tuple(history),
+            struct.unpack(f"<{self.vocab_size}f", raw),
+            result["page_bytes"],
+        )
+        self._handles[handle] = image
+        weakref.finalize(image, self._drops.put, handle)
+        return image
+
+    def new_cache(self):  # unref: ignore[unused-method]
+        from context_time_travel.checkpoint_cache import CheckpointCache
+
+        return CheckpointCache(4 * 1024**3, 128)
+
+    def metadata(self, key):
+        if key == "general.architecture":
+            return self._text["model_type"]
+        if key == self._text["model_type"] + ".rope.freq_base":
+            return self._text.get("rope_parameters", {}).get(
+                "rope_theta", self._text.get("rope_theta")
+            )
+        raise KeyError(key)
+
+    def contract_fields(self):  # unref: ignore[unused-method]
+        return {"tokenizer_identity": self._tokenizer_id}
+
+    def piece(self, token):  # unref: ignore[unused-method]
+        return self._decode_token(token)
+
+    def is_eog(self, token):  # unref: ignore[unused-method]
+        return token in self._eos
+
+    @contextmanager
+    def lease(self):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Closed vLLM backend")
+            self._drain()
+            lease = _Lease()
+            try:
+                yield lease
+            finally:
+                lease.image = None
+                self._drain()
+
+    def position(self, lease):
+        return -1 if lease.image is None else len(lease.image.history) - 1
+
+    def consume(self, lease, ids):
+        from context_time_travel.execution_receipt import tokens_digest
+
+        ids = tuple(ids)
+        prior = lease.image
+        history = prior.history if prior else ()
+        if not ids or len(history) + len(ids) > self._capacity:
+            raise ValueError("Invalid consumed extension")
+        result = self._rpc(
+            PCCWorker.pcc_consume, prior.handle if prior else None, list(ids)
+        )
+        lease.image = self._image(result, history + ids)
+        self.last_execution_receipt = {  # unref: ignore[unused-attribute]
+            "operator": "direct-decode" if prior else "layer-prefill",
+            "position": len(history),
+            "count": len(ids),
+            "tokens_sha256": tokens_digest(ids),
+            "chunks": result["chunks"],
+        }
+
+    def logits(self, lease):
+        return self.export(lease).frontier
+
+    def export(self, lease):
+        if lease.image is None:
+            raise ValueError("No consumed vLLM frontier")
+        return lease.image
+
+    def restore(
+        self, lease: _Lease, state: bytes | _ResidentImage, *, history, frontier
+    ):
+        history = tuple(history)
+        if isinstance(state, _ResidentImage):
+            if (
+                self._handles.get(state.handle) is not state
+                or state.history != history
+                or state.frontier != frontier
+            ):
+                raise ValueError("Resident image differs from the PCC snapshot")
+            lease.image = state
+        elif isinstance(state, bytes) and state:
+            raw = struct.pack(f"<{self.vocab_size}f", *frontier)
+            with tempfile.TemporaryDirectory(prefix="vllm-pcc-") as stage:
+                path = Path(stage) / "state.safetensors"
+                path.write_bytes(state)
+                result = self._rpc(
+                    PCCWorker.pcc_load,
+                    str(path),
+                    list(history),
+                    hashlib.sha256(raw).hexdigest(),
+                    self.profile["execution_profile_id"],
+                )
+            lease.image = self._image(result, history)
+        else:
+            raise ValueError("Unknown PCC image type")
+        return lease.image
+
+    def serialize(self, lease, state):
+        if state is not self.export(lease):
+            raise ValueError("PCC lease does not own the requested snapshot")
+        with tempfile.TemporaryDirectory(prefix="vllm-pcc-") as stage:
+            path = Path(stage) / "state.safetensors"
+            self._rpc(
+                PCCWorker.pcc_save,
+                state.handle,
+                str(path),
+                self.profile["execution_profile_id"],
+            )
+            return path.read_bytes()
+
+    def work_counters(self):
+        with self._lock:
+            self._drain()
+            return self._rpc(PCCWorker.pcc_stats)
+
+    def clear_cached_histories(self):  # unref: ignore[unused-method]
+        # History ownership resides in PCC's Store and its checkpoint cache.
+        with self._lock:
+            self._drain()
+
+    def close(self):
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._engine.llm_engine.engine_core.shutdown()

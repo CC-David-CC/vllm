@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Worker extension for a dedicated single-rank PCC numerical engine."""
+
+import os
+from dataclasses import dataclass
+from importlib.metadata import version
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import torch
+
+from vllm import SamplingParams, __version__
+from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_snapshot import ResidentKVSnapshot
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.request import Request
+
+from .checkpoint import CHECKPOINT_VERSION, VOCAB_SIZE, digest
+from .state import (
+    CacheViews,
+    atomic_save,
+    new_schedule,
+    page_rows,
+    profile,
+    read_state,
+    restore,
+    run_step,
+    snapshot,
+)
+
+
+@dataclass
+class _Image:
+    pages: ResidentKVSnapshot
+    tables: tuple[list[int], ...]
+    frontier: torch.Tensor
+
+
+class PCCWorker:
+    model_runner: Any  # Provided by the vLLM worker extension interface.
+
+    def pcc_open(self):
+        runner = self.model_runner
+        if hasattr(self, "_pcc_images") or runner.req_states.req_id_to_index:
+            raise RuntimeError("PCC requires an idle, dedicated engine")
+        config = runner.vllm_config
+        if (
+            config.parallel_config.world_size != 1
+            or runner.speculator is not None
+            or config.scheduler_config.max_num_seqs != 1
+            or not config.additional_config.get("qwen4_reference_arithmetic")
+        ):
+            raise ValueError(
+                "PCC requires the qualified single-sequence reference profile"
+            )
+        size, hash_size = resolve_kv_cache_block_sizes(runner.kv_cache_config, config)
+        self._pcc_manager = KVCacheManager(
+            runner.kv_cache_config,
+            runner.model_config.max_model_len,
+            size,
+            hash_size,
+            enable_caching=False,
+        )
+        self._pcc_views = CacheViews(runner).views
+        self._pcc_images: dict[str, _Image] = {}
+        self._pcc_forward_tokens = 0
+        self._pcc_profile = profile(runner)
+        self._pcc_profile.pop("model")
+        self._pcc_profile["source_version"] = __version__
+        self._pcc_profile["cuda"] = torch.version.cuda
+        self._pcc_profile["libraries"] = {
+            name: version(name) for name in ("transformers", "triton", "cuda-bindings")
+        }
+        self._pcc_profile["fp8_e8m0"] = (
+            is_deep_gemm_e8m0_used()
+            if runner.model_config.quantization == "fp8"
+            else None
+        )
+        return os.getpid(), self._pcc_profile
+
+    def pcc_stats(self):
+        return {
+            "forward_tokens": self._pcc_forward_tokens,
+            "consumed_tokens": self._pcc_forward_tokens,
+            "images": len(self._pcc_images),
+            "free_pages": self._pcc_manager.block_pool.get_num_free_blocks(),
+        }
+
+    def pcc_drop(self, handles):
+        for handle in handles:
+            image = self._pcc_images.pop(handle, None)
+            if image is not None:
+                image.pages.release()
+
+    def _pcc_publish(self, request, frontier):
+        if frontier.dtype != torch.float32 or frontier.shape != (1, VOCAB_SIZE):
+            raise ValueError("Invalid consumed frontier")
+        tables = self._pcc_manager.get_block_ids(request.request_id)
+        rows = page_rows(self._pcc_views, tables)
+        size = sum(
+            self._pcc_views.tensors[i].tensor[0].nbytes * len(blocks)
+            for i, blocks in rows.items()
+        )
+        handle = uuid4().hex
+        raw = frontier.numpy().tobytes()
+        owner = ResidentKVSnapshot.take(self._pcc_manager, request)
+        self._pcc_images[handle] = _Image(owner, tables, frontier)
+        return {
+            "handle": handle,
+            "count": len(owner.prefix),
+            "frontier": raw,
+            "page_bytes": size,
+            "tables": tables,
+        }
+
+    @torch.inference_mode()
+    def pcc_consume(self, parent, ids):
+        image = None if parent is None else self._pcc_images[parent]
+        prefix = () if image is None else image.pages.prefix
+        if (
+            not ids
+            or any(type(t) is not int or not 0 <= t < VOCAB_SIZE for t in ids)
+            or len(prefix) + len(ids) > self._pcc_manager.max_model_len
+        ):
+            raise ValueError("Invalid PCC input tokens or capacity")
+        params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=1)
+        req_id = uuid4().hex
+        request = Request(req_id, list(prefix or ids), params, pooling_params=None)
+        request.num_computed_tokens = len(prefix)
+        manager = self._pcc_manager
+        chunks = []
+
+        def step(history, tokens, copies=None):
+            pos = request.num_computed_tokens
+            schedule = new_schedule(
+                history,
+                params,
+                manager.get_block_ids(req_id),
+                seed=tokens[0] if pos else None,
+                zero_ids=manager.take_new_block_ids(),
+                request_id=req_id,
+            )
+            schedule.kv_cache_block_copies = copies
+            logits, actual = run_step(self.model_runner, schedule, pos)
+            self._pcc_forward_tokens += len(actual["forward_ids"])
+            if actual["forward_ids"] != list(tokens):
+                raise RuntimeError("vLLM consumed different IDs from PCC history")
+            request.num_computed_tokens += len(tokens)
+            chunks.append([pos, len(tokens)])
+            return logits
+
+        try:
+            if image is None:
+                if manager.allocate_slots(request, len(ids)) is None:
+                    raise MemoryError("Insufficient pages for prefill")
+                frontier = step(list(ids), ids)
+            else:
+                for i, token in enumerate(ids):
+                    history = list(request.all_token_ids)
+                    request.append_output_token_ids(token)
+                    if i == 0:
+                        with image.pages.writable_fork(request, 1) as copies:
+                            frontier = step(history, [token], copies)
+                    else:
+                        if manager.allocate_slots(request, 1) is None:
+                            raise MemoryError("Insufficient pages to extend the branch")
+                        frontier = step(history, [token])
+            result = self._pcc_publish(request, frontier)
+            result["chunks"] = chunks
+            return result
+        finally:
+            manager.free(request)
+            finished = SchedulerOutput.make_empty()
+            finished.finished_req_ids = {req_id}
+            self.model_runner.finish_requests(finished)
+
+    @torch.inference_mode()
+    def pcc_save(self, handle, path, execution_id):
+        image = self._pcc_images[handle]
+        state = snapshot(self._pcc_views, page_rows(self._pcc_views, image.tables))
+        state["frontier"] = image.frontier
+        atomic_save(
+            Path(path),
+            state,
+            {
+                "version": CHECKPOINT_VERSION,
+                "profile": self._pcc_profile,
+                "execution_id": execution_id,
+                "prefix": list(image.pages.prefix),
+                "block_ids": image.tables,
+                "tensors": {k: digest(v) for k, v in state.items()},
+            },
+        )
+
+    @torch.inference_mode()
+    def pcc_load(self, path, history, frontier_sha256, execution_id):
+        manifest, state = read_state(Path(path))
+        if (
+            manifest.get("profile") != self._pcc_profile
+            or manifest.get("execution_id") != execution_id
+            or manifest.get("prefix") != history
+            or digest(state["frontier"]) != frontier_sha256
+        ):
+            raise ValueError(
+                "PCC checkpoint differs from the requested history, profile or frontier"
+            )
+        if not history or len(history) > self._pcc_manager.max_model_len:
+            raise ValueError("Invalid PCC checkpoint length")
+        params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=1)
+        request = Request(uuid4().hex, history, params, pooling_params=None)
+        manager = self._pcc_manager
+        try:
+            if manager.allocate_slots(request, len(history)) is None:
+                raise MemoryError("Insufficient pages to reopen the snapshot")
+            manager.take_new_block_ids()  # Every live page below is overwritten.
+            live = manager.get_block_ids(request.request_id)
+            rows = page_rows(self._pcc_views, live, manifest["block_ids"])
+            restore(self._pcc_views, rows, state)
+            request.num_computed_tokens = len(history)
+            return self._pcc_publish(request, state["frontier"])
+        finally:
+            manager.free(request)

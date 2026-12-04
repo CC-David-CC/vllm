@@ -7,16 +7,16 @@ from contextlib import nullcontext
 
 import torch
 from checkpoint_io import VOCAB_SIZE, digest
-from checkpoint_worker import (
-    CONTINUATION,
+from checkpoint_worker import CONTINUATION
+
+from vllm import SamplingParams
+from vllm.entrypoints.pcc.state import (
     CacheViews,
     new_schedule,
     page_rows,
     run_step,
     snapshot,
 )
-
-from vllm import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_snapshot import ResidentKVSnapshot
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
