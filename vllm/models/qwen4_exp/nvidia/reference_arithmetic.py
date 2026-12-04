@@ -24,8 +24,34 @@ from .qsa import Qwen4ExpQSAAttention, Qwen4ExpQSANvidiaMetadata
 from .reference_experts import ExpertLinear, routed_experts
 
 
+def _capture_row(row, compute, pool, stream):
+    inputs = torch.empty_like(row)
+    inputs.copy_(row)
+    compute(inputs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, pool=pool, stream=stream):
+        output = compute(inputs)
+    return graph, inputs, output
+
+
 class ReferenceResidual(GatedResidual):
+    decode_graph: torch.cuda.CUDAGraph | None = None
+
     def mix(self, hidden_states):
+        if self.use_combine and hidden_states.shape[0]:
+            if self.decode_graph is None:
+                self.decode_graph, self.decode_input, self.decode_output = _capture_row(
+                    hidden_states[:1], self._mix, self.decode_pool, self.decode_stream
+                )
+            if hidden_states.shape[0] == 1:
+                self.decode_input.copy_(hidden_states)
+                self.decode_graph.replay()
+                mixed, injection = self.decode_output
+                return hidden_states, mixed.clone(), injection.clone()
+        mixed, injection = self._mix(hidden_states)
+        return hidden_states, mixed, injection
+
+    def _mix(self, hidden_states):
         normalized = self.hc_norm(hidden_states)
         if self.use_combine:
             down, inject, _ = self.input_mix_weight_down_block_inject.weight.split(
@@ -38,7 +64,7 @@ class ReferenceResidual(GatedResidual):
         lowrank = F.silu(F.linear(normalized, down) / self.hc_count)
         gate = self.input_mix_weight_up(lowrank).sigmoid()
         branches = (gate * normalized).unflatten(-1, (self.hc_count, self.hidden_size))
-        return hidden_states, branches.mean(-2), injection
+        return branches.mean(-2), injection
 
     def combine(self, hidden_states, block_output: BlockOutput, injection):
         if isinstance(block_output, GatedSharedMoEOutput):
@@ -56,26 +82,24 @@ class ReferenceResidual(GatedResidual):
 
 
 class ReferenceMoE(Qwen4ExpSparseMoeBlock):
+    decode_graph: torch.cuda.CUDAGraph | None = None
+    config_norm_topk: bool
+
     def forward(self, hidden_states, already_sequence_parallel=False):
         if self.decode_graph is None and hidden_states.shape[0]:
             # Capture during the runner's memory profile, before it sizes the KV pool.
-            self._capture_decode(hidden_states[:1])
+            self.decode_graph, self.decode_input, self.decode_output = _capture_row(
+                hidden_states[:1],
+                self._compute,
+                self.decode_pool,
+                self.projections[0].stream,
+            )
         if hidden_states.shape[0] == 1:
+            assert self.decode_graph is not None
             self.decode_input.copy_(hidden_states)
             self.decode_graph.replay()
             return self.decode_output.clone()
         return self._compute(hidden_states)
-
-    def _capture_decode(self, row):
-        self.decode_input = torch.empty_like(row)
-        self.decode_input.copy_(row)
-        self._compute(self.decode_input)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(
-            graph, pool=self.decode_pool, stream=self.projections[0].stream
-        ):
-            self.decode_output = self._compute(self.decode_input)
-        self.decode_graph = graph
 
     def _compute(self, hidden_states):
         experts = self.experts.routed_experts
@@ -103,7 +127,6 @@ class ReferenceMoE(Qwen4ExpSparseMoeBlock):
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "", reduce_results=True):
         super().__init__(vllm_config, prefix=prefix, reduce_results=reduce_results)
-        self.decode_graph = None
         self.config_norm_topk = vllm_config.model_config.hf_text_config.norm_topk_prob
 
 
@@ -405,6 +428,9 @@ class ReferenceDecoderLayer(Qwen4ExpDecoderLayer):
         super().__init__(vllm_config, **kwargs)
         self.mlp.projections = projections
         self.mlp.decode_pool = decode_pool
+        for residual in (self.attn_hyper_connection, self.mlp_hyper_connection):
+            residual.decode_pool = decode_pool
+            residual.decode_stream = projections[0].stream
 
     @classmethod
     def factory(cls, config):
