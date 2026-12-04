@@ -17,6 +17,7 @@ from safetensors.torch import save_file
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
 from .checkpoint import VOCAB_SIZE, canonical_json, digest, read_manifest, sha256_file
@@ -130,6 +131,20 @@ def snapshot(views, rows):
         ids = torch.tensor(blocks, device=tensor.device)
         state[f"page_{index}"] = tensor.index_select(0, ids).cpu().contiguous()
     return state
+
+
+def zero_private_pages(views, tables, parent=()):
+    """Initialize every serialized byte before a private page's first write."""
+    if parent:
+        shared = {block for group in parent for block in group}
+        tables = [[block for block in group if block not in shared] for group in tables]
+    if not any(tables):
+        return
+    for index, blocks in page_rows(views, tables).items():
+        if blocks:
+            tensor = views.tensors[index].tensor
+            ids = async_tensor_h2d(blocks, device=tensor.device, dtype=torch.long)
+            tensor.index_fill_(0, ids, 0)
 
 
 def validate_page_state(views, rows, state):

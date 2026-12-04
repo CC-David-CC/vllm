@@ -32,6 +32,7 @@ from .state import (
     run_step,
     snapshot,
     validate_page_state,
+    zero_private_pages,
 )
 
 
@@ -155,10 +156,15 @@ class PCCWorker:
             chunks.append([pos, len(tokens)])
             return logits
 
+        def allocate(count):
+            blocks = manager.allocate_slots(request, count)
+            if blocks is None:
+                raise MemoryError("Insufficient pages for PCC input")
+            zero_private_pages(self._pcc_views, blocks.get_block_ids())
+
         try:
             if image is None:
-                if manager.allocate_slots(request, len(ids)) is None:
-                    raise MemoryError("Insufficient pages for prefill")
+                allocate(len(ids))
                 frontier = step(list(ids), ids)
             else:
                 for i, token in enumerate(ids):
@@ -166,10 +172,14 @@ class PCCWorker:
                     request.append_output_token_ids(token)
                     if i == 0:
                         with image.pages.writable_fork(request, 1) as copies:
+                            zero_private_pages(
+                                self._pcc_views,
+                                manager.get_block_ids(req_id),
+                                image.tables,
+                            )
                             frontier = step(history, [token], copies)
                     else:
-                        if manager.allocate_slots(request, 1) is None:
-                            raise MemoryError("Insufficient pages to extend the branch")
+                        allocate(1)
                         frontier = step(history, [token])
             result = self._pcc_publish(request, frontier)
             result["chunks"] = chunks

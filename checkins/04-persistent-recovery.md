@@ -191,3 +191,19 @@ the schedule, controller and full frontier with exactly 2,058 forwards.
 Raw captures, restore receipts and comparison logs are under
 `/mnt/fast_cache/work/pcc-qwen4-integration/vllm-pcc-recovery.hwQYcf`
 on `llm-60`.
+
+The failing workload produced the same payload hashes again under byte
+instrumentation. The cache planner overlays groups starting at offset
+zero of a shared block layout. The ring occupies 11,200 bytes across ten
+layers. Each GDN layer uses 2,146,304 bytes of a 2,228,224-byte slot.
+The saved page includes the gaps and the rest of the physical row.
+
+| Profile | Changed ring slack (bytes) | Changed GDN slack (bytes) | Changed model state bytes | Changed checksum characters in header | Matching continuation rows |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP8 | 21,370,522 | 2,081,977 | 0 | 122 | 5 of 5 |
+| BF16 | 21,371,583 | 2,776,308 | 0 | 121 | 5 of 5 |
+
+All changed page bytes had been zero in the original. Both copies of the
+saved frontier and every attention page matched. Each continuation row
+contained 248,320 FP32 logits. See `{fp8,bf16}-2055/workload-diff.json`
+and `workload-ownership.json` in the same directory.

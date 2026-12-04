@@ -8,7 +8,17 @@ import torch
 from safetensors.torch import save_file
 
 from vllm.entrypoints.pcc.checkpoint import CHECKPOINT_VERSION, canonical_json, digest
-from vllm.entrypoints.pcc.state import atomic_save, logical_tables, read_state
+from vllm.entrypoints.pcc.state import (
+    atomic_save,
+    logical_tables,
+    read_state,
+    zero_private_pages,
+)
+from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
+    CanonicalKVCaches,
+    CanonicalKVCacheTensor,
+)
 
 
 def test_repeated_serialization_has_one_content_address(tmp_path):
@@ -51,3 +61,15 @@ def test_logical_page_table_is_independent_of_allocator_order():
     expected = [[1, 2], [0, 1], [3]]
     assert logical_tables([[5, 9], [0, 5], [2]]) == expected
     assert logical_tables([[3, 2], [0, 3], [9]]) == expected
+
+
+def test_recycled_pages_clear_all_packed_bytes_and_preserve_shared_rows():
+    storage = torch.full((6, 32), 37, dtype=torch.int8)
+    views = CanonicalKVCaches(
+        [CanonicalKVCacheTensor(storage, 32)],
+        [[CanonicalKVCacheRef(0, 32)], [CanonicalKVCacheRef(0, 4)]],
+    )
+    zero_private_pages(views, ([1, 4], [0, 3]), parent=([1, 2], [5]))
+    expected = torch.full_like(storage, 37)
+    expected[3:5] = 0
+    assert torch.equal(storage, expected)
