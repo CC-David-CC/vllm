@@ -1,8 +1,9 @@
 # 03 Resident copy-on-write forks
 
-Native page sharing, independent branch replay and the PCC controller
-checks below passed for BF16 and FP8 on `llm-60`. Extended lifecycle
-qualification remains open.
+Both MTP-off reference profiles passed the resident COW gate on `llm-60`.
+Two children shared the same complete GPU pages, wrote private tails,
+and matched both independent continuations with zero repeated prefix
+forwards. The controller and broader release gates are recorded below.
 
 Commit `345644c38` transfers the pages of a consumed request into an
 immutable resident snapshot. It retains the native block-pool references
@@ -75,8 +76,7 @@ two tokens 400 using trace replay. At the nested frontier all 248,320
 logits matched the PCC result for both checkpoints. The trace also matched
 the first four left-branch logit rows. Run `bash nested.sh` in the same
 directory for the `nested-oracle` commands and inspect
-`{bf16,fp8}-2055/nested-oracle.json`. Extended controller failure cases
-remain open.
+`{bf16,fp8}-2055/nested-oracle.json`.
 
 ## Controller lifecycle and shared-store gates
 
@@ -93,3 +93,6 @@ passed all 58 model-free cases. The G1–G5 release runner uses a separate
 frozen native backend profile and oracle. The vLLM fixtures in this
 check-in have their own raw evidence and targeted checks. Cumulative
 G1–G5 certification remains open.
+
+The same-store cold sibling test in check-in 04 also preserved both heads
+after resident eviction and restart at adjacent page boundaries.

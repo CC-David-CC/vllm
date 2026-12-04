@@ -1,7 +1,9 @@
 # 04 Persistent recovery
 
-Status pending. The isolated fresh-process recovery gate passed for BF16
-and FP8 at 2,055 tokens.
+The MTP-off reference profiles passed the fresh-process, corruption,
+publication and explicit reconstruction tests below for BF16 and FP8.
+Speculative draft state is outside these profiles and remains open for
+check-in 06.
 
 The initial probe runs an isolated vLLM worker through the existing worker
 extension interface. It allocates pages through `KVCacheManager`, uses the
@@ -407,3 +409,24 @@ The `sustained/speed.json` file contains every trial. Run
 The separate `reopen` process restored the greedy turns at positions
 40 and 2,058 with zero prefix forwards and matched all eight subsequent
 tokens and the terminal full row for each.
+
+### Two durable futures in the same store
+
+With the engine at `cf408ba7d`, each reference profile forked the same
+2,173-token root into two named branches in its own store. The left
+branch stopped on a full attention page at 2,176 and the right branch
+used the next page at 2,177. Both saves were idempotent. A fresh driver
+and GPU worker opened the heads in reverse order after seven capture-side
+cache evictions. Each restored the original controller, history and
+248,320 logits with zero prefix forwards. Four new forwards on the right
+and five on the left reproduced the independent vLLM replay through
+position 2,181. The root still matched. Releasing the cache returned all
+759 originally free BF16 scheduler pages and all 1,287 FP8 pages.
+
+On `llm-60`, run `bash run.sh` in a fresh copy of
+`/mnt/fast_cache/work/pcc-qwen4-integration/vllm-boundary-store.ZOPbwz`
+with empty `bf16` and `fp8` output directories. It invokes
+`tools/pcc/branch_model_probe.py boundary-capture` and `boundary-reopen`
+with `--tokens 2173` and the corresponding public replay from check-in
+03. Each profile's `boundary-forks.json` and `boundary-reopen.json` record
+the worker identities, logits digests, disk receipts and measured work.

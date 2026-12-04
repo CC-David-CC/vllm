@@ -131,9 +131,103 @@ def reopen(model, directory):
     )
 
 
+def boundary_forks(model, prefix, oracle, directory, *, cold):
+    """Keep both durable children across native page growth and resident eviction."""
+    backend = model.backend
+    model.cache.entry_limit = 2
+    initial = backend.work_counters()
+    checkpoints = directory / "boundary-forks.json"
+    if cold:
+        saved = json.loads(checkpoints.read_text())
+        assert saved["worker"] != backend.native_pid and saved["driver"] != os.getpid()
+        root = saved["root"]
+    else:
+        root = model.create(prefix)
+        model.checkpoint(root)
+        saved = dict(root=root, driver=os.getpid(), worker=backend.native_pid, tips={})
+
+    # At a 2,173-token root these endpoints are 2,176 (full) and 2,177 (partial).
+    cuts = {"left": 3, "right": 4}
+    order = reversed(BRANCHES) if cold else BRANCHES
+    receipts = {}
+    for name in order:
+        token, cut = BRANCHES[name], cuts[name]
+        expected = oracle["branches"][name]["rows"]
+        if cold:
+            tip = model.store.head(name).tip
+            binding = saved["tips"][name]
+            assert tip == binding["snapshot"]
+            receipt = model.restore_checkpoint(tip)
+            assert receipt["forward_tokens"] == 0
+            assert receipt["payload_sha256"] == binding["save"]["payload_sha256"]
+            assert model.controller(tip) == binding["controller"]
+        else:
+            assert model.restore_checkpoint(root)["forward_tokens"] == 0
+            model.store.fork(name, root)
+            start = model.start_generation(
+                root, {"temperature": 1, "allowed": [token]}, name
+            )
+            before = backend.work_counters()
+            turn = model.generate_turn(start, cut)
+            assert turn.token_ids == (token,) * cut
+            assert (
+                backend.work_counters()["forward_tokens"] - before["forward_tokens"]
+                == cut
+            )
+            tip = turn.snapshot_id
+            receipt = model.save_branch(name, 0, tip, f"save-{name}")
+            assert model.save_branch(name, 0, tip, f"save-{name}") == receipt
+            saved["tips"][name] = dict(
+                snapshot=tip, controller=model.controller(tip), save=receipt
+            )
+        assert model.controller(tip)["next_draw"] == cut
+        assert model.history(tip) == tuple(prefix + [token] * cut)
+        assert row_digest(model.next_logits(tip)) == expected[cut]
+        assert model.store.head(name).revision == 1
+        before = backend.work_counters()
+        suffix = model.generate_turn(tip, 8 - cut)
+        assert suffix.token_ids == (token,) * (8 - cut)
+        assert row_digest(suffix.logits) == expected[8]
+        assert model.controller(suffix.snapshot_id)["next_draw"] == 8
+        after = backend.work_counters()
+        assert after["forward_tokens"] - before["forward_tokens"] == 8 - cut
+        receipts[name] = dict(
+            position=len(prefix) + cut,
+            row=expected[cut],
+            final_row=expected[8],
+            suffix_forwards=8 - cut,
+            receipt=receipt,
+        )
+
+    assert model.restore_checkpoint(root)["forward_tokens"] == 0
+    assert row_digest(model.next_logits(root)) == oracle["branches"]["left"]["rows"][0]
+    assert model.controller(root) == {"status": "idle"}
+    assert (
+        saved["tips"]["left"]["save"]["payload_sha256"]
+        != saved["tips"]["right"]["save"]["payload_sha256"]
+    )
+    assert model.cache.entry_evictions > 0
+    model.cache.clear()
+    final = backend.work_counters()
+    assert final["free_pages"] == initial["free_pages"] and final["images"] == 0
+    assert final["forward_tokens"] == (9 if cold else len(prefix) + 16)
+    report = dict(
+        worker=backend.native_pid,
+        branches=receipts,
+        evictions=model.cache.entry_evictions,
+        counters=final,
+    )
+    if cold:
+        write_json(directory / "boundary-reopen.json", report)
+    else:
+        write_json(checkpoints, {**saved, "capture": report})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("capture", "reopen"))
+    parser.add_argument(
+        "mode", choices=("capture", "reopen", "boundary-capture", "boundary-reopen")
+    )
     parser.add_argument("directory", type=Path)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--tokens", type=int, required=True)
@@ -146,7 +240,15 @@ def main():
     backend = PCCBackend(args.model, max(256, args.tokens + 16), trust_remote_code=True)
     try:
         model = PCCBranchingModel(args.directory / "store", backend, backend.profile)
-        if args.mode == "capture":
+        if args.mode.startswith("boundary-"):
+            boundary_forks(
+                model,
+                prefix,
+                json.loads(args.oracle.read_text()),
+                args.directory,
+                cold=args.mode == "boundary-reopen",
+            )
+        elif args.mode == "capture":
             capture(model, prefix, json.loads(args.oracle.read_text()), args.directory)
         else:
             reopen(model, args.directory)
