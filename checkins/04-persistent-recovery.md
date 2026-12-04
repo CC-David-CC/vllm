@@ -368,3 +368,42 @@ optimized comparison, use the capture command from check-in 02 with
 `VLLM_USE_DEEP_GEMM_E8M0=1` and omit `--reference-arithmetic`. Run the
 same Torch command against that capture. The GPU run directory contains
 the exact command sequence in `qualify.sh` and `torch-qualify.sh`.
+
+### Faster single-token reference arithmetic
+
+Commit `1ded578b68fd18936064f245aaf0f491bd030ca3` records the existing
+single-token MoE operations in
+one CUDA graph per decoder layer. Replaying the graph with the new hidden
+state still routes to the experts selected by that token. Each graph uses
+the same projections, quantization and reductions as its eager execution.
+All 40 graphs were ready before the first client request. Available KV
+memory changed from 27.27 to 27.22 GiB for FP8 and from 16.38 to
+16.35 GiB for BF16 on this GPU.
+
+In six warmed 12-token pairs at the same 2,058-position boundary, the
+FP8 native turn went from 11.22 to **25.08 tokens/s** and BF16 from
+16.63 to **25.27 tokens/s**. These times include the final logit export.
+Both profiles reproduced the frozen independent-Torch frontier at 67 and
+2,055 positions. They also matched the expected short greedy continuation,
+the interrupted 2,058-position full row and the final row after a
+five-token continuation in a new process. Each disk restore consumed
+zero prefix tokens.
+
+Evidence is in
+`/mnt/fast_cache/work/pcc-qwen4-integration/vllm-accurate-release.hHF2aB`
+on `llm-60`. Its `run.sh` invokes `tools/pcc/native_turn_probe.py` with
+the frozen `cow-oracle.json` for each precision, and `env.sh` supplies
+the 67-token public replay through `--short-oracle`. Each profile's
+`turn.json`, `turn-reopen.json` and `turn-speed.json` record the graph
+count, worker processes, positions, counters, row digests and timings.
+
+The same five natural prompts used in the Blackwell benchmark yielded
+66, 512, 37, 512 and 512 tokens under the accurate FP8 profile. Median
+streamed decode was **26.71 tokens/s** (26.59–26.95). Including setup
+from a resident prompt and the final row, the median was **26.43 tokens/s**.
+The `sustained/speed.json` file contains every trial. Run
+`tools/pcc/turn_benchmark.py` with `--profile reference` and
+`VLLM_USE_DEEP_GEMM_E8M0=0` to repeat this measurement.
+The separate `reopen` process restored the greedy turns at positions
+40 and 2,058 with zero prefix forwards and matched all eight subsequent
+tokens and the terminal full row for each.
