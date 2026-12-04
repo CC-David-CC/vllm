@@ -567,11 +567,13 @@ steps:
   - tests/models/qwen4_exp/test_hc_ops.py
   - tests/models/qwen4_exp/test_mega_moe.py
   - tests/models/qwen4_exp/test_qsa_reference.py
+  - tests/models/qwen4_exp/test_reference_experts.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/qwen4_exp/test_hc_ops.py
     - pytest -v -s tests/models/qwen4_exp/test_mega_moe.py
     - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
+    - pytest -v -s tests/models/qwen4_exp/test_reference_experts.py
   mirror:
     amd:
       label: ":amd: (MI355) Qwen4 Exp HC Kernels"

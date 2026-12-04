@@ -39,3 +39,20 @@ for workflows such as speculative decoding. For more information, see: <https://
 
     By default, `VLLM_ENABLE_V1_MULTIPROCESSING=1` so you can use vLLM without having to worry about
     accidentally making deterministic subsequent operations that rely on random state.
+
+## Comparing Qwen4 BF16 routed experts with PyTorch
+
+For single-GPU numerical debugging, use
+`--additional-config '{"qwen4_bf16_reference_experts":true}'` with
+`--enforce-eager --moe-backend triton --max-num-seqs 1` and unquantized
+BF16 Qwen4 weights. This mode uses vLLM's gate and routing decisions.
+If an expert receives seven tokens, its two BF16 matrix multiplies use
+exactly seven rows. Padding can make cuBLAS choose a different reduction
+and change the rounding of a real row. The mode also rounds each expert's
+weighted output to BF16 and adds contributions in ascending expert order.
+
+The evaluator prepares CUDA graphs for the row counts allowed by
+`--max-num-batched-tokens`. Choose a small token budget for short
+diagnostics to limit startup time and memory. The option concerns routed
+expert arithmetic. Attention, the shared expert and recurrent layers
+still use their configured implementations.

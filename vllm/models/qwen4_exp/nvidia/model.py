@@ -4,6 +4,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -99,6 +100,9 @@ from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
 
+if TYPE_CHECKING:
+    from .reference_experts import ReferenceExperts
+
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
 _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
@@ -190,10 +194,14 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         vllm_config: VllmConfig,
         prefix: str = "",
         reduce_results: bool = True,
+        reference_experts: "ReferenceExperts | None" = None,
     ) -> None:
         super().__init__(
             vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results
         )
+        self.reference_experts = reference_experts
+        if reference_experts is not None and not self.defer_shared_add:
+            raise ValueError("Qwen4 reference experts require a separate shared expert")
         if self.defer_shared_add:
             assert self.shared_expert is not None
             self._shared_stream = (
@@ -255,7 +263,19 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 output_ready.record(stream)
         else:
             shared, shared_gate = self._ungated_shared_expert(hidden_states)
-        routed = self.experts(hidden_states=hidden_states, router_logits=hidden_states)
+        if self.reference_experts is None:
+            routed = self.experts(
+                hidden_states=hidden_states, router_logits=hidden_states
+            )
+        else:
+            scores, _ = self.gate(hidden_states)
+            weights, ids = self.experts.router.select_experts(
+                hidden_states, scores, topk_indices_dtype=torch.int32
+            )
+            experts = self.experts.routed_experts
+            routed = self.reference_experts(
+                hidden_states, ids, weights, experts.w13_weight, experts.w2_weight
+            )
         if stream is not None:
             output_ready.wait(main)
         return GatedSharedMoEOutput(routed, shared, shared_gate)
@@ -273,6 +293,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         layer_type: str,
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
+        reference_experts: "ReferenceExperts | None" = None,
     ) -> None:
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
@@ -345,6 +366,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             self.mlp = Qwen4ExpSparseMoeBlock(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.mlp",
+                reference_experts=reference_experts,
                 reduce_results=not self.use_hc_sequence_parallel,
             )
 
@@ -532,6 +554,20 @@ class Qwen4ExpModel(nn.Module):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        options = vllm_config.additional_config
+        use_reference = (
+            options.get("qwen4_bf16_reference_experts", False)
+            if isinstance(options, dict)
+            else False
+        )
+        if not isinstance(use_reference, bool):
+            raise ValueError("qwen4_bf16_reference_experts requires a boolean")
+        reference_experts = None
+        if use_reference:
+            from .reference_experts import ReferenceExperts
+
+            reference_experts = ReferenceExperts(vllm_config)
+
         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
             layer_idx = extract_layer_index(prefix)
             return Qwen4ExpDecoderLayer(
@@ -539,6 +575,7 @@ class Qwen4ExpModel(nn.Module):
                 layer_type=config.layer_types[layer_idx],
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
+                reference_experts=reference_experts,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
