@@ -386,6 +386,72 @@ optimized comparison, use the capture command from check-in 02 with
 same Torch command against that capture. The GPU run directory contains
 the exact command sequence in `qualify.sh` and `torch-qualify.sh`.
 
+### Locating the optimized FP8 discrepancy
+
+The error is present in the original prefill, before saving or restoring
+a branch. At 2,055 tokens, 228,163 of 248,320 NVFP4-profile logits
+differed from independent Torch by more than 0.05. The median absolute
+difference was 0.34375, and three of the top five IDs agreed. Removing the
+mean signed difference from the row still left 0.45322 RMS. At 67 tokens,
+227,840 entries exceeded 0.05 and all five top IDs agreed as a set.
+These counts use the stored FP32 rows after verifying both SHA-256 digests.
+
+Changing the compiled worker's attention cache from NVFP4 to BF16 kept
+the official FP8 weights, E8M0 expert scales, E4M3 indexer, stable block
+selection and MTP-off settings. Torch used the matching KV semantics for
+each comparison. The implementation and storage layout of attention can
+change with its cache format.
+
+| Prefix tokens | NVFP4 KV max / RMS | BF16 KV max / RMS |
+| ---: | ---: | ---: |
+| 67 | 2.67969 / 0.50709 | 3.68750 / 0.51347 |
+| 2,055 | 3.00000 / 0.50864 | 2.31250 / 0.59786 |
+
+Both BF16-cache frontiers kept the Torch top token. The error remained
+well above the frozen limits in both runs. This rules out changing the
+attention-cache format alone as a fix. The control reused the compiled
+worker and Torch comparator from the 139.95 tokens/s run above and changed
+only `--cache-dtype nvfp4` to `--cache-dtype auto` in its capture command.
+`vllm-fp8-cache-ab.iZXlvr/run.sh` on the same GPU host reproduces the two
+captures and their independent comparisons. Throughput was not timed for
+this control.
+
+A second experiment isolated the mixture-of-experts block during decode.
+An isolated copy of `0c5eb2f4e` ran the reference worker through 67 input
+tokens. Its complete saved page and raw frontier matched the qualified
+control byte for byte. For single-token forwards only, the experiment
+dispatched the 40 expert blocks to their ordinary vLLM implementation.
+It kept reference attention, recurrent layers, residual mixing, BF16 KV
+and FP32 expert scales. Feeding token 123 once gave a maximum difference
+of 2.19922 and RMS of 0.33564 against the qualified continuation. After
+feeding the same token three times, the two workers chose different next
+IDs (88 in the experiment and 198 in the control).
+
+This probe measures the decode expert path with the Triton backend. The
+139.95 tokens/s profile also changes other operators and uses DeepGEMM.
+`vllm-fp8-decode-moe-ab.6BE8BC/run.sh` reproduces the short capture.
+Its `compare.py` verifies the starting row against the independent Torch
+digest and compares continuation rows only while their inputs agree.
+
+Repeating the experiment separately for the routed and shared expert
+paths used the same source and prefix. All three arms ran their one-row
+expert call outside its CUDA graph so the ordinary and reference code
+could be selected independently. The reference control matched all eight
+saved continuation rows. Both experimental arms started with the same
+physical page contents and frontier as the control.
+
+| Single-token expert implementation | First forward max / RMS | Second forward max / RMS | First changed greedy choice |
+| --- | ---: | ---: | --- |
+| Both reference, control | 0 / 0 | 0 / 0 | All eight agreed |
+| Ordinary routed, reference shared | 1.87500 / 0.32178 | 2.58670 / 0.34694 | Third forward |
+| Reference routed, ordinary shared | 0 / 0 | 0.13086 / 0.02301 | All eight agreed |
+
+The ordinary routed expert path alone changed the third greedy choice.
+The ordinary shared expert first exceeded the limits on the second forward
+and reached 2.33301 maximum and 0.47034 RMS on the eighth. The runs used
+`vllm-fp8-expert-split.Y24kRI/{run.sh,control.sh}` and recorded all
+same-history comparisons in `{routed,shared,control}-result.json`.
+
 ### Faster single-token reference arithmetic
 
 Commit `1ded578b68fd18936064f245aaf0f491bd030ca3` records the existing
