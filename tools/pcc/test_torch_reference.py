@@ -4,11 +4,44 @@
 from unittest.mock import patch
 
 import torch
-from torch_reference import indexer_mask
+from torch_reference import indexer_mask, nvfp4_cache_values
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
 from vllm.utils.torch_utils import set_default_torch_dtype
+
+
+def test_nvfp4_cache_midpoint_ties_choose_even_with_one_scale_per_group():
+    points = torch.tensor(
+        [
+            -6,
+            -5,
+            -3.5,
+            -2.5,
+            -1.75,
+            -1.25,
+            -0.75,
+            -0.25,
+            0,
+            0.25,
+            0.75,
+            1.25,
+            1.75,
+            2.5,
+            3.5,
+            5,
+        ],
+        dtype=torch.bfloat16,
+    )
+    rounded = points.new_tensor(
+        [-6, -4, -4, -2, -2, -1, -1, -0.0, 0, 0, 1, 1, 2, 2, 4, 4]
+    )
+    torch.testing.assert_close(
+        nvfp4_cache_values(torch.cat((points, 2 * points))),
+        torch.cat((rounded, 2 * rounded)),
+        atol=0,
+        rtol=0,
+    )
 
 
 def test_e4m3_indexer_matches_transformers_compressed_key_rounding():

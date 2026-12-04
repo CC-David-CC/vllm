@@ -171,11 +171,13 @@ def make_engine(args, length):
         enable_extensible_kv_cache=False,
         num_gpu_blocks_override=64,
         gpu_memory_utilization=0.88,
-        enforce_eager=True,
+        enforce_eager=not args.cuda_graphs,
         enable_flashinfer_autotune=False,
         additional_config={"qwen4_reference_arithmetic": args.reference_arithmetic},
         moe_backend=args.moe_backend,
-        gdn_prefill_backend=args.gdn_prefill_backend,
+        gdn_prefill_backend=(
+            None if args.gdn_prefill_backend == "auto" else args.gdn_prefill_backend
+        ),
         sparse_indexer_topk_backend=args.indexer_topk,
         hf_config_path=str(args.hf_config.resolve()) if args.hf_config else None,
         attention_config={"indexer_kv_dtype": args.indexer_dtype},
@@ -239,6 +241,7 @@ def main():
         command.add_argument("--model", type=Path, required=True)
         command.add_argument("--hf-config", type=Path)
         command.add_argument("--reference-arithmetic", action="store_true")
+        command.add_argument("--cuda-graphs", action="store_true")
         command.add_argument("--engram", choices=("gpu", "cpu", "disk"), required=True)
         command.add_argument("--cache-dtype", choices=("auto", "nvfp4"), default="auto")
         command.add_argument("--indexer-dtype", choices=("auto", "fp8"), default="auto")

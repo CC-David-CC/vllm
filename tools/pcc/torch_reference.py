@@ -119,37 +119,71 @@ class Weights:
 
         module.ngram_embedding.forward = lookup
 
-    def expert_weight(self, prefix, expert, name):
+    def expert_weight(self, prefix, expert, name, e8m0=False):
         key = f"{prefix}{expert}.{name}_proj.weight"
         values = self.tensor(key).to("cuda", torch.float32)
         scales = self.tensor(key + "_scale_inv").to("cuda", torch.float32)
-        return (
+        decoded = (
             values
             * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)[
                 : values.shape[0], : values.shape[1]
             ]
         )
+        if not e8m0:
+            return decoded
+        rows, cols = decoded.shape
+        blocks = decoded.reshape(rows // 128, 128, cols // 128, 128)
+        peak = blocks.abs().amax((1, 3), keepdim=True).clamp_min(1e-4)
+        scale = (peak / 448).log2().ceil().exp2()
+        return ((blocks / scale).to(torch.float8_e4m3fn).float() * scale).reshape_as(
+            decoded
+        )
 
 
-def fp8_activations(values, min_amax):
+def fp8_activations(values, min_amax, e8m0=False):
     groups = values.float().unflatten(-1, (-1, 128))
     scales = groups.abs().amax(-1, keepdim=True).clamp_min(min_amax) / 448
+    if e8m0:
+        scales = scales.log2().ceil().exp2()
     encoded = (groups / scales).clamp(-448, 448).to(torch.float8_e4m3fn)
     return (encoded.float() * scales).flatten(-2)
 
 
-def fp8_experts(weights, prefix, hidden, ids, routing):
-    inputs = fp8_activations(hidden, 1e-10)
-    slots = hidden.new_empty((*ids.shape, hidden.shape[-1]))
+def fp8_experts(weights, prefix, hidden, ids, routing, *, e8m0=False):
+    inputs = fp8_activations(hidden, 1e-10, e8m0)
+    slots = hidden.new_empty(
+        (*ids.shape, hidden.shape[-1]), dtype=torch.float32 if e8m0 else hidden.dtype
+    )
     for expert in ids.unique().tolist():
         row, slot = torch.where(ids == expert)
         x = inputs[row]
-        gate = F.linear(x, weights.expert_weight(prefix, expert, "gate")).bfloat16()
-        up = F.linear(x, weights.expert_weight(prefix, expert, "up")).bfloat16()
-        middle = fp8_activations(F.silu(gate.float()) * up.float(), 1 / 512)
-        down = F.linear(middle, weights.expert_weight(prefix, expert, "down"))
-        slots[row, slot] = (down * routing[row, slot, None].float()).bfloat16()
+        gate = F.linear(
+            x, weights.expert_weight(prefix, expert, "gate", e8m0)
+        ).bfloat16()
+        up = F.linear(x, weights.expert_weight(prefix, expert, "up", e8m0)).bfloat16()
+        middle = F.silu(gate.float()) * up.float()
+        middle = (
+            fp8_activations(middle.bfloat16(), 448e-10, True)
+            if e8m0
+            else fp8_activations(middle, 1 / 512)
+        )
+        down = F.linear(middle, weights.expert_weight(prefix, expert, "down", e8m0))
+        if e8m0:
+            down = down.bfloat16().float()
+        slots[row, slot] = (down * routing[row, slot, None].float()).to(slots.dtype)
     return slots.float().sum(1).bfloat16()
+
+
+def nvfp4_cache_values(values):
+    """Round post-RoPE KV to the closest scaled E2M1 value, with even ties."""
+    groups = values.float().unflatten(-1, (-1, 16))
+    scales = (groups.abs().amax(-1, keepdim=True) / 6).clamp(2**-9, 448)
+    scales = scales.to(torch.float8_e4m3fn).float()
+    # List even codes first so argmin resolves midpoint ties to even.
+    levels = values.new_tensor([0, 1, 2, 4, 0.5, 1.5, 3, 6], dtype=torch.float32)
+    distance = (groups.abs().unsqueeze(-1) - scales.unsqueeze(-1) * levels).abs()
+    rounded = levels[distance.argmin(-1)] * scales
+    return rounded.copysign(groups).flatten(-2).to(values.dtype)
 
 
 @torch.inference_mode()
@@ -157,20 +191,27 @@ def reference_logits(model, manifest):
     profile = manifest["profile"]
     config_json = json.loads((model / "config.json").read_text())
     fp8 = "quantization_config" in config_json
+    e8m0 = manifest.get("fp8_e8m0") is True
     if fp8 and (
         config_json["quantization_config"].get("weight_block_size") != [128, 128]
         or config_json["quantization_config"].get("quant_method") != "fp8"
-        or profile["moe_backend"] != "triton"
-        or manifest.get("fp8_e8m0") is not False
+        or not (
+            (profile["moe_backend"] == "triton" and manifest.get("fp8_e8m0") is False)
+            or (
+                profile["moe_backend"] == "auto"
+                and e8m0
+                and profile["gpu"].startswith("NVIDIA RTX PRO 6000 Blackwell")
+            )
+        )
     ):
-        raise ValueError("FP8 reference requires Triton MoE with recorded FP32 scales")
+        raise ValueError("Unsupported FP8 expert format or scale configuration")
     if (
         profile["dtype"] != "torch.bfloat16"
-        or profile["kv_cache_dtype"] != "auto"
+        or profile["kv_cache_dtype"] not in ("auto", "nvfp4")
         or profile["indexer_dtype"] not in ("auto", "fp8")
         or profile["indexer_topk"] != "torch"
     ):
-        raise ValueError("Expected BF16 attention KV and stable QSA selection")
+        raise ValueError("Unsupported reference cache format or QSA ordering")
     config = config_json["text_config"]
     config["layer_types"] = [
         "indexed_attention" if t == "full_attention" else t
@@ -197,6 +238,22 @@ def reference_logits(model, manifest):
             stack.enter_context(
                 patch.object(hf, name, inspect.unwrap(getattr(hf, name)))
             )
+        if profile["kv_cache_dtype"] == "nvfp4":
+            attention = hf.eager_attention_forward
+
+            def quantized_attention(module, query, key, value, *args, **kwargs):
+                return attention(
+                    module,
+                    query,
+                    nvfp4_cache_values(key),
+                    nvfp4_cache_values(value),
+                    *args,
+                    **kwargs,
+                )
+
+            stack.enter_context(
+                patch.object(hf, "eager_attention_forward", quantized_attention)
+            )
         weights = Weights(model, stack)
         embeddings = torch.cat(
             [
@@ -214,7 +271,7 @@ def reference_logits(model, manifest):
             if fp8:
                 skip += ("mlp.experts.",)
                 layer.mlp.experts.forward = partial(
-                    fp8_experts, weights, prefix + "mlp.experts."
+                    fp8_experts, weights, prefix + "mlp.experts.", e8m0=e8m0
                 )
             weights.place(layer, prefix, skip)
             if layer.ple is not None:
