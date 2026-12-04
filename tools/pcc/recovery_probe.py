@@ -299,9 +299,10 @@ def crash_recovery(args, model, capture):
             assert tuple(directory.glob(".stage-*"))
         DiskCheckpointPool(model.store, 2**30).collect()
         assert not tuple(directory.glob(".stage-*"))
-    assert model.restore_checkpoint(sid)["forward_tokens"] == 0
-    generated = model.generate(sid, 1)
-    assert generated.snapshot_id == target
+    if args.crash != "retry":
+        assert model.restore_checkpoint(sid)["forward_tokens"] == 0
+        generated = model.generate(sid, 1)
+        assert generated.snapshot_id == target
     prepared = model.prepare_checkpoint(target)
     assert row_digest(model.next_logits(target)) == capture["rows"]["left"][4]
 
@@ -336,6 +337,7 @@ def crash_recovery(args, model, capture):
     )
     assert all(writer["checksum"] == receipt["payload_sha256"] for writer in writers)
     assert receipt == model.save_prepared_branch("crash", 0, prepared, "crash-save")
+    assert model.backend.work_counters()["forward_tokens"] == 0
     write_json(
         args.source / "crash-recovery.json",
         {

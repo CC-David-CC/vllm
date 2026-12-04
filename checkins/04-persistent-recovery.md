@@ -207,3 +207,20 @@ All changed page bytes had been zero in the original. Both copies of the
 saved frontier and every attention page matched. Each continuation row
 contained 248,320 FP32 logits. See `{fp8,bf16}-2055/workload-diff.json`
 and `workload-ownership.json` in the same directory.
+
+Commit `ff68a83ba` initializes the full backing rows of newly allocated
+PCC pages before native state writes or child copies. The same interrupted
+rebuild on `llm-60` then matched the complete published checkpoint hash
+in both profiles. Each interruption forwarded 2,055 prefill tokens. Each
+completed rebuild forwarded 2,058 tokens, preserved the controller, and
+reproduced the next five tokens and full logit rows. Explicitly reopening
+the existing disk checkpoint used zero prefix forwards. Final native free
+page counts returned to 1,292 for FP8 and 764 for BF16.
+
+`/mnt/fast_cache/work/pcc-qwen4-integration/vllm-pcc-page-audit.txgz12/pcc_page_audit.sh`
+on `llm-60` records the commands. To repeat the reconstruction on a
+temporary store copy, run the `tools/pcc/recovery_probe.py` command above
+from this directory. The two `recovery-faults.json` files contain the original
+and rebuilt hashes, counters and worker PIDs. Four checkpoint I/O tests
+also passed, including a recycled private page initially filled with
+nonzero bytes alongside a shared parent and the null page.
