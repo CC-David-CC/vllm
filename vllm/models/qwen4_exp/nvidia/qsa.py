@@ -78,6 +78,7 @@ from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
     build_qsa_nvfp4_primts_metadata,
+    is_cake_qsa_available,
     qsa_nvfp4_max_workspace_size,
     qsa_nvfp4_paged_attention,
     qsa_nvfp4_primts_attention,
@@ -445,11 +446,18 @@ class Qwen4ExpQSAImpl(
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.is_nvfp4 = kv_cache_dtype == "nvfp4"
+        self.nvfp4_backend = "default"
         if self.is_nvfp4:
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
             cap = current_platform.get_device_capability()
-            if cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
+            if current_platform.is_device_capability_family(120):
+                if not is_cake_qsa_available():
+                    raise NotImplementedError(
+                        "SM12x NVFP4 QSA requires FlashInfer with CAKE QSA kernels"
+                    )
+                self.nvfp4_backend = "cake"
+            elif cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
         self.cache_head_size = (
             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
@@ -571,6 +579,7 @@ class Qwen4ExpQSAImpl(
                 use_prefill_config,
                 out,
                 output_gate,
+                backend=self.nvfp4_backend,
             )
             return output
         if self.index_group is None:

@@ -5,6 +5,7 @@
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -356,6 +357,18 @@ _primts_plans: OrderedDict[tuple, _QSAPrimTSPlan] = OrderedDict()
 _primts_prefill_plans: OrderedDict[tuple, _QSAPrimTSPlan] = OrderedDict()
 
 
+@lru_cache(maxsize=1)
+def is_cake_qsa_available() -> bool:
+    try:
+        from flashinfer.experimental import cake_qsa_nvfp4
+    except ImportError:
+        return False
+    package = Path(cake_qsa_nvfp4.__file__).parent
+    return bool(cake_qsa_nvfp4.is_supported()) and (
+        (package / "csrc").is_dir() or (package / "aot" / "build_info.json").is_file()
+    )
+
+
 def qsa_nvfp4_paged_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -368,8 +381,10 @@ def qsa_nvfp4_paged_attention(
     is_prefill: bool,
     out: torch.Tensor,
     gate: torch.Tensor,
+    *,
+    backend: str = "default",
 ) -> None:
-    """NVFP4 QSA paged attention via FlashInfer's default backend (SM89-90)."""
+    """Run NVFP4 QSA with the FlashInfer backend selected for this device."""
     from flashinfer.sparse import qsa_sparse_paged_attention
 
     from ..qsa_hisparse import expand_qsa_block_indices
@@ -401,7 +416,7 @@ def qsa_nvfp4_paged_attention(
         output_gate=gate.reshape_as(q).contiguous(),
         k_sf=k[..., data_dim:].view(torch.float8_e4m3fn),
         v_sf=v[..., data_dim:].view(torch.float8_e4m3fn),
-        backend="default",
+        backend=backend,
     )
 
 
