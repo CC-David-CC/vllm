@@ -71,7 +71,9 @@ def next_schedule(cursor, output_count):
 
 class CheckpointWorker:
     @torch.inference_mode()
-    def pcc_checkpoint_probe(self, mode, path, prefix=None):
+    def pcc_checkpoint_probe(
+        self, mode, path, prefix=None, image=None, embedding_path=None
+    ):
         runner = self.model_runner
         if (
             runner.speculator is not None
@@ -119,6 +121,26 @@ class CheckpointWorker:
             group["block_size"] > 1 and len(prefix) % group["block_size"]
             for group in settings["groups"]
         )
+        features = []
+        if mode == "reopen" and manifest.get("image") != image:
+            raise ValueError("Retained image binding differs from the saved checkpoint")
+        if image is not None:
+            from image_probe import image_embeddings, image_feature
+
+            feature = image_feature(prefix, image, runner.model_config.hf_config)
+            features.append(feature)
+            if mode == "capture":
+                matrix = image_embeddings(
+                    embedding_path,
+                    image,
+                    runner.model_config.hf_text_config.hidden_size,
+                    len(prefix),
+                )
+                runner.encoder_cache.encoder_outputs[feature.identifier] = matrix.to(
+                    device=runner.device, dtype=runner.model_config.dtype
+                )
+            elif embedding_path is not None:
+                raise ValueError("Reopen uses only the saved grid and native pages")
         views = CacheViews(runner).views
         params = SamplingParams(
             temperature=0.0, max_tokens=CONTINUATION + 1, ignore_eos=True
@@ -137,9 +159,13 @@ class CheckpointWorker:
         first_continuation = None
 
         if mode == "capture":
-            frontier, prefill = run_step(
-                runner, new_schedule(prefix, params, tables, zero_ids=zero_ids), 0
-            )
+            initial = new_schedule(prefix, params, tables, zero_ids=zero_ids)
+            initial.scheduled_new_reqs[0].mm_features = features
+            frontier, prefill = run_step(runner, initial, 0)
+            if features:
+                rope = runner.model_state.rope_state
+                result["prefill_mrope"] = rope.get_positions(len(prefix)).cpu().tolist()
+                runner.encoder_cache.free_encoder_cache(features[0].identifier)
             assert prefill["forward_ids"] == prefix
             state = snapshot(views, rows)
             state["frontier"] = frontier
@@ -156,6 +182,7 @@ class CheckpointWorker:
                     block_ids=tables,
                     seed=seed,
                     tensors={name: digest(tensor) for name, tensor in state.items()},
+                    **({"image": image} if features else {}),
                 ),
             )
         else:
@@ -168,6 +195,7 @@ class CheckpointWorker:
                 torch.equal(tensor, state[name]) for name, tensor in relocated.items()
             )
             first_continuation = new_schedule(prefix, params, tables, seed=seed)
+            first_continuation.scheduled_new_reqs[0].mm_features = features
 
         result["checkpoint_sha256"] = sha256_file(path)
         result["checkpoint_bytes"] = path.stat().st_size
@@ -185,6 +213,10 @@ class CheckpointWorker:
                 else next_schedule(cursor, i + 1)
             )
             logits, record = run_step(runner, schedule, cursor)
+            if features:
+                record["mrope"] = (
+                    runner.model_state.rope_state.get_positions(1).flatten().tolist()
+                )
             assert record["forward_ids"] == [expected_id]
             expected_id = record["sampled"]
             continuation.append(record)

@@ -187,7 +187,7 @@ def nvfp4_cache_values(values):
 
 
 @torch.inference_mode()
-def reference_logits(model, manifest):
+def reference_logits(model, manifest, *, image=None):
     profile = manifest["profile"]
     config_json = json.loads((model / "config.json").read_text())
     fp8 = "quantization_config" in config_json
@@ -226,6 +226,14 @@ def reference_logits(model, manifest):
     tokens = torch.tensor([manifest["prefix"]], device="cuda")
     count = tokens.shape[1]
     positions = torch.arange(count, device="cuda").expand(3, 1, -1)
+    if image is not None:
+        start, image_embeddings, image_positions = image
+        stop = start + len(image_embeddings)
+        if not 0 <= start < stop <= count or image_positions.shape != positions.shape:
+            raise ValueError("Image rows or three-axis positions do not fit the prefix")
+        if not torch.all(tokens[:, start:stop] == config_json["image_token_id"]):
+            raise ValueError("Expected image placeholders at every retained image row")
+        positions = image_positions.to(device="cuda", dtype=torch.long)
     mask = torch.zeros((1, 1, count, count), device="cuda", dtype=torch.bfloat16)
     mask.masked_fill_(
         torch.ones_like(mask, dtype=torch.bool).triu(1), torch.finfo(mask.dtype).min
@@ -261,6 +269,8 @@ def reference_logits(model, manifest):
                 for token in manifest["prefix"]
             ]
         ).to("cuda", torch.bfloat16)
+        if image is not None:
+            embeddings[start:stop].copy_(image_embeddings)
         hidden = embeddings.unsqueeze(0).repeat(1, 1, config.hc_count)
         rotary = hf.Qwen4ExpTextRotaryEmbedding(config=config).cuda()(hidden, positions)
         for i in range(config.num_hidden_layers):
@@ -300,6 +310,9 @@ def main():
     parser.add_argument("checkpoint", type=Path, help="PCC state.safetensors")
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument(
+        "--embedding", type=Path, help="Retained SVE1 payload for an image checkpoint"
+    )
+    parser.add_argument(
         "--output", type=Path, required=True, help="Reference evidence directory"
     )
     args = parser.parse_args()
@@ -313,7 +326,24 @@ def main():
     for name, expected in manifest["profile"]["model_manifest"].items():
         if sha256_file(args.model / name) != expected:
             raise ValueError(f"Reference model metadata differs for {name}")
-    reference = reference_logits(args.model, manifest)
+    image = None
+    binding = manifest.get("image")
+    if bool(args.embedding) != (binding is not None):
+        raise ValueError("An image checkpoint requires its bound embedding")
+    if binding is not None:
+        from image_probe import hf_positions, image_embeddings
+        from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
+
+        config = Qwen4ExpConfig.from_dict(
+            json.loads((args.model / "config.json").read_text())
+        )
+        prefix = manifest["prefix"]
+        positions = hf_positions(prefix, binding, config)
+        matrix = image_embeddings(
+            args.embedding, binding, config.text_config.hidden_size, len(prefix)
+        )
+        image = (binding["offset"], matrix, positions)
+    reference = reference_logits(args.model, manifest, image=image)
     if reference.shape != measured.shape:
         raise ValueError("Reference and captured vocabularies differ")
     errors = measured.double() - reference.double()

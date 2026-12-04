@@ -87,7 +87,7 @@ def compare(directory):
         )
 
 
-def public_generation(engine, directory, prefix):
+def public_generation(engine, directory, prefix, prompt=None):
     from vllm import SamplingParams
 
     with safe_open(str(directory / "state.safetensors"), framework="pt") as saved:
@@ -105,7 +105,11 @@ def public_generation(engine, directory, prefix):
         logprobs=-1,
         flat_logprobs=True,
     )
-    (request,) = engine.generate([{"prompt_token_ids": prefix}], params, use_tqdm=False)
+    (request,) = engine.generate(
+        [prompt if prompt is not None else {"prompt_token_ids": prefix}],
+        params,
+        use_tqdm=False,
+    )
     (output,) = request.outputs
     flat = output.logprobs
     if list(request.prompt_token_ids) != prefix:
@@ -144,14 +148,19 @@ def public_generation(engine, directory, prefix):
     )
 
 
-def make_engine(args, length):
+def make_engine(args, length, *, with_image=False):
     from vllm import LLM
 
     engine_capacity = max(length + 16, 256)
     return LLM(
         model=str(args.model.resolve()),
         trust_remote_code=True,
-        language_model_only=True,
+        language_model_only=not with_image,
+        **(
+            {"enable_mm_embeds": True, "limit_mm_per_prompt": {"image": 0, "video": 0}}
+            if with_image
+            else {}
+        ),
         max_model_len=engine_capacity,
         max_num_seqs=1,
         max_num_batched_tokens=engine_capacity,
@@ -193,15 +202,28 @@ def run(args):
     directory = args.directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
     checkpoint = directory / "state.safetensors"
-    if args.mode in ("capture", "cow", "cow-oracle", "nested-oracle"):
+    image = None
+    embedding_path = getattr(args, "embedding", None)
+    if getattr(args, "image_fixture", None) is not None:
+        fixture = json.loads(args.image_fixture.read_text())
+        prefix, image = fixture["prefix"], fixture["image"]
+        length = len(prefix)
+    elif args.mode in ("capture", "cow", "cow-oracle", "nested-oracle"):
         length = args.tokens
         assert length > 0
         prefix = (FIXTURE * ((length + len(FIXTURE) - 1) // len(FIXTURE)))[:length]
     else:
         with safe_open(str(checkpoint), framework="pt") as saved:
-            prefix = read_manifest(saved)["prefix"]
+            manifest = read_manifest(saved)
+            prefix, image = manifest["prefix"], manifest.get("image")
         length = len(prefix)
-    engine = make_engine(args, length)
+    if bool(embedding_path) != (
+        image is not None and args.mode in ("capture", "public")
+    ):
+        raise ValueError(
+            "Image capture and public generation require a retained embedding"
+        )
+    engine = make_engine(args, length, with_image=image is not None)
     if args.mode == "nested-oracle":
         from cow_worker import public_trajectory
 
@@ -223,12 +245,52 @@ def run(args):
         write_json(directory / f"{args.mode}.json", result)
         return
     if args.mode == "public":
-        public_generation(engine, directory, prefix)
+        prompt = None
+        if image is not None:
+            from image_probe import image_embeddings, image_feature
+
+            config = engine.llm_engine.model_config.hf_config
+            feature = image_feature(prefix, image, config)
+            matrix = image_embeddings(
+                embedding_path, image, config.text_config.hidden_size, length
+            )
+            start = feature.mm_position.offset
+            prompt = dict(
+                prompt_token_ids=prefix[: start + 1] + prefix[start + len(matrix) :],
+                multi_modal_data={
+                    "image": dict(
+                        image_embeds=matrix.bfloat16(),
+                        image_grid_thw=feature.data["image_grid_thw"].data.unsqueeze(0),
+                    )
+                },
+            )
+        public_generation(engine, directory, prefix, prompt)
         return
     (result,) = engine.collective_rpc(
         "pcc_checkpoint_probe",
-        args=(args.mode, str(checkpoint), prefix if args.mode == "capture" else None),
+        args=(
+            args.mode,
+            str(checkpoint),
+            prefix if args.mode == "capture" else None,
+            image,
+            str(embedding_path.resolve()) if embedding_path else None,
+        ),
     )
+    if image is not None:
+        from image_probe import hf_positions
+
+        reference = hf_positions(
+            prefix, image, engine.llm_engine.model_config.hf_config
+        )
+        if (
+            args.mode == "capture"
+            and result["prefill_mrope"] != reference[:, 0].tolist()
+        ):
+            raise ValueError("vLLM image positions differ from Transformers")
+        cursor = int(reference.max()) + 1
+        for i, step in enumerate(result["continuation"]):
+            if step["mrope"] != [cursor + i] * 3:
+                raise ValueError("Image continuation has an incorrect rotary position")
     write_json(directory / f"{args.mode}.json", result)
 
 
@@ -257,7 +319,13 @@ def main():
         command.add_argument(
             "--gdn-prefill-backend", choices=("auto", "triton"), default="auto"
         )
-    for name in ("capture", "cow", "cow-oracle", "nested-oracle"):
+    capture = commands.choices["capture"]
+    source = capture.add_mutually_exclusive_group(required=True)
+    source.add_argument("--tokens", type=int)
+    source.add_argument("--image-fixture", type=Path)
+    for name in ("capture", "public"):
+        commands.choices[name].add_argument("--embedding", type=Path)
+    for name in ("cow", "cow-oracle", "nested-oracle"):
         commands.choices[name].add_argument("--tokens", type=int, required=True)
     commands.add_parser("check").add_argument("directory", type=Path)
     commands.add_parser("cow-check").add_argument("directory", type=Path)

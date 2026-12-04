@@ -3,6 +3,7 @@
 """Qwen4 eager arithmetic for full-logit and recurrent-state comparisons."""
 
 from functools import partial
+from typing import cast
 
 import torch
 import torch.nn.functional as F
@@ -14,9 +15,11 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
 
+from ..common.qsa_indexer import QSAIndexerMetadata
 from .hyperconnection import BlockOutput, GatedResidual, GatedSharedMoEOutput
 from .model import Qwen4ExpDecoderLayer, Qwen4ExpSparseMoeBlock
 from .ple_layer import Qwen4ExpPLELayer
@@ -318,6 +321,8 @@ class ReferenceQSA(Qwen4ExpQSAAttention):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.use_fused_qsa_prepare = False
+        mm = kwargs["vllm_config"].model_config.multimodal_config
+        self.multimodal_positions = mm is not None and not mm.language_model_only
 
     def forward(self, positions, hidden_states):
         metadata = get_forward_context().attn_metadata
@@ -326,7 +331,10 @@ class ReferenceQSA(Qwen4ExpQSAAttention):
         main = metadata[self.layer_name]
         assert isinstance(main, Qwen4ExpQSANvidiaMetadata)
         size = hidden_states.size(0)
-        pos = positions if positions.ndim == 1 else positions[0]
+        indexer_meta = cast(
+            QSAIndexerMetadata, metadata[self.indexer.raw_key_cache.prefix]
+        )
+        pos = indexer_meta.logical_positions[:size]
         parts = [2 * self.q_size, self.kv_size, self.kv_size]
         if self.fuse_indexer_projection:
             parts.append(self.index_qk_size)
@@ -342,9 +350,15 @@ class ReferenceQSA(Qwen4ExpQSAAttention):
             size, self.num_kv_heads, self.head_dim
         )
         value = F.linear(hidden_states, wv).reshape_as(key)
+        rope_pos = positions if self.multimodal_positions else pos
         cos, sin = (
-            self.rotary_emb.cos_sin_cache[pos.long()].to(query.dtype).chunk(2, dim=-1)
+            self.rotary_emb.cos_sin_cache[rope_pos.long()]
+            .to(query.dtype)
+            .chunk(2, dim=-1)
         )
+        if rope_pos.ndim == 2:
+            cos = apply_interleaved_rope(cos, self.rotary_emb.mrope_section)
+            sin = apply_interleaved_rope(sin, self.rotary_emb.mrope_section)
         cos, sin = cos.repeat(1, 2)[:, None, :], sin.repeat(1, 2)[:, None, :]
 
         def prepare(tensor, norm):
@@ -505,6 +519,8 @@ class ReferenceDecoderLayer(Qwen4ExpDecoderLayer):
             )
         mm_config = config.model_config.multimodal_config
         if mm_config is not None and not mm_config.language_model_only:
-            raise ValueError(
-                "Qwen4 reference arithmetic currently requires language_model_only"
-            )
+            text = config.model_config.hf_text_config
+            if not text.rope_parameters.get("mrope_interleaved"):
+                raise ValueError(
+                    "Qwen4 multimodal reference requires interleaved M-RoPE"
+                )
