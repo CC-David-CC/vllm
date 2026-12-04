@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Run each stage of the PCC checkpoint probe in a fresh vLLM engine."""
+
+import argparse
+import json
+from pathlib import Path
+
+from checkpoint_worker import CONTINUATION, VOCAB_SIZE, read_manifest
+from safetensors import safe_open
+from safetensors.torch import load_file
+
+FIXTURE = [5, 123, 123, 248044, 88, 248044, 1045, 248319, 2096, 400, 493]
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def compare(directory):
+    capture = json.loads((directory / "capture.json").read_text())
+    reopen = json.loads((directory / "reopen.json").read_text())
+    assert capture["pid"] != reopen["pid"]
+    assert capture["checkpoint_sha256"] == reopen["checkpoint_sha256"]
+    assert capture["frontier_sha256"] == reopen["frontier_sha256"]
+    assert capture["seed"] == reopen["seed"]
+    assert capture["prefix_length"] == reopen["prefix_length"]
+    length = capture["prefix_length"]
+    assert len(capture["continuation"]) == len(reopen["continuation"]) == CONTINUATION
+    reference = load_file(str(directory / "capture-continuation.safetensors"))
+    restored = load_file(str(directory / "reopen-continuation.safetensors"))
+    diagnostic = []
+    for step, (before, after) in enumerate(
+        zip(capture["continuation"], reopen["continuation"], strict=True)
+    ):
+        difference = reference[f"step_{step}"] - restored[f"step_{step}"]
+        diagnostic.append(
+            {
+                "position": length + step,
+                "same_forward_ids": before["forward_ids"] == after["forward_ids"],
+                "same_sampled_ids": before["sampled"] == after["sampled"],
+                "same_logit_bytes": before["logit_sha256"] == after["logit_sha256"],
+                "max_abs": float(difference.abs().max()),
+                "rms": float(difference.square().mean().sqrt()),
+            }
+        )
+    positions = [
+        position
+        for step in reopen["continuation"]
+        for position in step["forward_positions"]
+    ]
+    result = {
+        "version": capture["profile"]["version"],
+        "frontier_tokens": length,
+        "source_worker_pid": capture["pid"],
+        "restored_worker_pid": reopen["pid"],
+        "disk_bytes": capture["checkpoint_bytes"],
+        "cache_groups": len(capture["tables"]),
+        "frontier_logits": VOCAB_SIZE,
+        "frontier_logit_bytes_equal": True,
+        "prefix_forwards": sum(position < length for position in positions),
+        "positions": positions,
+        "continuation": diagnostic,
+    }
+    write_json(directory / "result.json", result)
+    if positions != list(range(length, length + CONTINUATION)):
+        raise SystemExit("The reopened worker did not forward only the suffix")
+    if not all(
+        row["same_forward_ids"] and row["same_sampled_ids"] and row["same_logit_bytes"]
+        for row in diagnostic
+    ):
+        raise SystemExit(
+            "The continuation diverged. See result.json for full-logit errors."
+        )
+
+
+def manifest_prefix_length(path):
+    with safe_open(str(path), framework="pt") as checkpoint:
+        return len(read_manifest(checkpoint)["prefix"])
+
+
+def run(args):
+    from vllm import LLM
+
+    directory = args.directory.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    checkpoint = directory / "state.safetensors"
+    if args.mode == "capture":
+        length = args.tokens
+        assert length > 0
+        prefix = (FIXTURE * ((length + len(FIXTURE) - 1) // len(FIXTURE)))[:length]
+    else:
+        length = manifest_prefix_length(checkpoint)
+        prefix = None
+    engine_capacity = max(length + 16, 256)
+    engine = LLM(
+        model=str(args.model.resolve()),
+        trust_remote_code=True,
+        language_model_only=True,
+        max_model_len=engine_capacity,
+        max_num_seqs=1,
+        max_num_batched_tokens=engine_capacity,
+        worker_extension_cls="checkpoint_worker.CheckpointWorker",
+        enable_prefix_caching=False,
+        enable_extensible_kv_cache=False,
+        num_gpu_blocks_override=64,
+        gpu_memory_utilization=0.88,
+        enforce_eager=True,
+        enable_flashinfer_autotune=False,
+        moe_backend=args.moe_backend,
+        gdn_prefill_backend=args.gdn_prefill_backend,
+        sparse_indexer_topk_backend=args.indexer_topk,
+        hf_config_path=str(args.hf_config.resolve()) if args.hf_config else None,
+        hf_overrides={"architectures": ["Qwen4ExpForConditionalGeneration"]},
+        attention_config={"indexer_kv_dtype": args.indexer_dtype},
+        kv_cache_dtype=args.cache_dtype,
+        engram_config={
+            "cpu_offload": args.engram == "cpu",
+            "disk_offload": args.engram == "disk",
+        },
+    )
+    (result,) = engine.collective_rpc(
+        "pcc_checkpoint_probe", args=(args.mode, str(checkpoint), prefix)
+    )
+    write_json(directory / f"{args.mode}.json", result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="mode", required=True)
+    for name in ("capture", "reopen"):
+        command = commands.add_parser(name)
+        command.add_argument("directory", type=Path)
+        command.add_argument("--model", type=Path, required=True)
+        command.add_argument("--hf-config", type=Path)
+        command.add_argument("--engram", choices=("gpu", "cpu", "disk"), required=True)
+        command.add_argument("--cache-dtype", choices=("auto", "nvfp4"), default="auto")
+        command.add_argument("--indexer-dtype", choices=("auto", "fp8"), default="auto")
+        command.add_argument(
+            "--indexer-topk",
+            choices=("auto", "torch"),
+            default="torch",
+            help="Stable QSA selection by default. Use auto for comparisons.",
+        )
+        command.add_argument(
+            "--moe-backend", choices=("auto", "triton"), default="auto"
+        )
+        command.add_argument(
+            "--gdn-prefill-backend", choices=("auto", "triton"), default="auto"
+        )
+    commands.choices["capture"].add_argument("--tokens", type=int, required=True)
+    commands.add_parser("check").add_argument("directory", type=Path)
+    args = parser.parse_args()
+    if args.mode == "check":
+        compare(args.directory)
+    else:
+        run(args)
+
+
+if __name__ == "__main__":
+    main()

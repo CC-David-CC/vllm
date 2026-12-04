@@ -1,0 +1,85 @@
+# 04 Persistent recovery
+
+Status pending. The isolated fresh-process recovery gate passed for BF16
+and FP8 at 2,055 tokens.
+
+The initial probe runs an isolated vLLM worker through the existing worker
+extension interface. It allocates pages through `KVCacheManager`, uses the
+stock offloader's page views, and runs the existing model and sampler. The
+worker stores the consumed frontier and continues in one process. A second
+process reopens the pages at different physical addresses and forwards each
+new continuation token. The files preserve the entire raw 248,320-element
+logit row and the probe compares each new raw row byte for byte.
+
+## Observed results
+
+These runs used the installed vLLM `0.1.dev26393+gf247de72b` build on `llm-60`.
+
+| Profile | Consumed tokens | Cache groups | Prefix forwards | Saved frontier | New continuation |
+| --- | ---: | ---: | ---: | --- | --- |
+| FP8 weights, FP8 indexer, NVFP4 KV, GPU PLE | 67 | 9 | 0 | Byte-identical | Eight matching tokens and full logit rows |
+| BF16 weights and default cache dtypes, SSD PLE | 2,055 | 6 | 0 | Byte-identical | Failed, 2.75 maximum and 0.37128 RMS on the first new row |
+| BF16, Triton GDN and MoE, SSD PLE | 2,055 | 6 | 0 | Byte-identical | Failed, 2.140625 maximum and 0.35249 RMS on the first new row |
+| BF16, stable QSA selection, Triton GDN and MoE, SSD PLE | 2,055 | 6 | 0 | Byte-identical | Eight matching tokens and full logit rows |
+
+A BF16 audit compared each layer's allocated cache rows before and after
+relocation and found equal bytes. Two clean, separately instrumented BF16
+captures of the same prompt differed at the frontier by up to 1.71875, with
+0.30160 RMS. Both picked token 400. An identical-instrumentation rerun
+identified the first QSA layer as the first divergent layer. In another
+run, the same QSA scores and selected block set yielded different selection
+orders at the first divergent layer. Stable ordering also passed BF16
+recovery using the fork's Python code with the installed CUDA extensions.
+That runtime combination passed the FP8 proof at tokens 67 and 2,055 with
+an FP8 indexer and BF16 attention KV. The 2,055-token run used the default
+stable QSA selection and reproduced the frontier plus all eight new full
+logit rows.
+
+The stock `OffloadingConnector` with its filesystem tier wrote zero files for
+this diagnostic's 2,051-token FP8 prompt. Its 2,112-token cache page size
+exceeded that prompt length. The restarted server reported zero cached tokens.
+The ordinary prefix-cache path also reserves the final prompt token for a
+forward to obtain logits. For exact disk recovery the PCC adapter needs a
+path that restores both cache state and logits at the consumed frontier.
+
+## Reproduction
+
+Run each command from the fork with the intended vLLM runtime active. Run the
+commands sequentially so the previous GPU process has exited before reopening.
+
+```bash
+trial=$(mktemp -d)
+model=/mnt/fast_cache/models/Qwen4-35B-A3B-FP8
+profile=(--model "$model" --engram gpu --cache-dtype nvfp4 --indexer-dtype fp8)
+.venv/bin/python tools/pcc/probe.py capture "$trial" "${profile[@]}" --tokens 67
+.venv/bin/python tools/pcc/probe.py reopen "$trial" "${profile[@]}"
+.venv/bin/python tools/pcc/probe.py check "$trial"
+```
+
+For the BF16 trial use `--model /mnt/fast_cache/models/Qwen4-35B-A3B --engram disk`
+and `--tokens 2055`. Add `--moe-backend triton --gdn-prefill-backend triton` to
+both GPU commands for the Triton trial. Use `--indexer-topk torch` for stable
+selection, which is the PCC probe default. Use `--indexer-topk auto` to
+reproduce the original selection path. For the fork source reproduction,
+pass the external config using `--hf-config`. The current probe embeds the token
+history, selected next token, execution profile, and tensor digests in one
+atomically published file. The initial FP8 and BF16 measurements used a
+scratch version of the probe with a separate evidence file.
+
+Evidence is under `/mnt/fast_cache/work/pcc-qwen4-integration` on `llm-60`.
+
+- `vllm-stock-disk-probe.WvmaHy/result.json`
+- `vllm-exact-restore.FImvIz/result.json`
+- `vllm-bf16-restore.BNRrg7/result.json`
+- `vllm-bf16-restore-audit.dxkHH9/`
+- `vllm-bf16-strict.BZw0nK/result.json`
+- `vllm-bf16-qsa-audit.Gmy8eX/`
+- `vllm-bf16-stable-qsa.YecjUt/result.json`
+- `vllm-fork-source.tZEG66/result.json`
+- `vllm-fork-source.tZEG66/fork-bf16-2055/result.json`
+- `vllm-fork-source.tZEG66/fork-fp8-default-2055/result.json`
+- `vllm-fork-source.tZEG66/corruption-result.json`
+
+The probe refused a copy with one corrupt cache-page byte. Production
+scheduler admission, PCC transaction and controller integration, explicit
+reconstruction, and MTP recovery are pending.
