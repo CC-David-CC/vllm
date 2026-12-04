@@ -107,3 +107,25 @@ the failing logical-page comparisons. From that directory, `run-after.sh`
 records the two fresh-process invocations. Their outputs are `bf16/result.json`
 and `fp8/result.json`. The `reopen` command in the reproduction above now
 uses the reversed allocation.
+
+## Disk recovery with the independent-logit fixtures
+
+At both 67 and 2,055 consumed tokens, the experimental BF16 arithmetic
+profile in check-in 02 produced a frontier that matched independent Torch.
+A new worker restored each frontier from disk with its free page queue
+reversed. Both restored workers forwarded zero prefix tokens and matched
+every byte of the eight new full-vocabulary rows and every greedy token
+from the corresponding uninterrupted worker. The same disk checks passed
+for the experimental FP8 profile at both lengths, although its original
+frontier exceeded the independent Torch limits.
+
+On `llm-60`, the four `result.json` files in
+`vllm-bf16-native-precision.xljt0Q/{chunk,chunk-medium,fp8-67,fp8-2055}`
+record the source and restored worker PIDs, forwarded positions, logit
+comparisons and token comparisons. These are single-request, MTP-off
+worker tests on fork Python source `20a468bb7` with installed CUDA extensions.
+
+The follow-up FP8 activation-rounding experiment at `226e8b2cb` also
+restored both fixture lengths with zero prefix forwards, matching frontier
+bytes, and eight matching continuation rows and tokens. Its results are
+in the same evidence root under `explicit-67` and `explicit-2055`.

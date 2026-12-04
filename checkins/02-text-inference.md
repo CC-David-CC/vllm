@@ -1,6 +1,9 @@
 # 02 Text inference
 
-Status pending. Both BF16 and FP8 exceed the independent full-logit limits.
+Status pending. The optimized BF16 and FP8 profiles exceed the independent
+full-logit limits. Experimental worker profiles matched independent Torch
+byte for byte on both BF16 fixtures and the 67-token FP8 fixture. The
+2,055-token FP8 fixture still exceeds the limits.
 
 The vLLM worker records all 248,320 raw logits before sampler masking. Tests
 must use the same official checkpoint, consumed token IDs, precision, cache
@@ -217,3 +220,62 @@ took 75.9 µs, and automatic selection alone took 6.9 µs. This measurement
 covers the selection kernel calls. The PCC qualification probe still uses
 the Torch implementation by default. The harness and results are in
 `vllm-upstream-topk.hNdhLv/{check-topk.py,topk-result.json}` on `llm-60`.
+
+## Independent logits with explicit rounding
+
+On `llm-60`, an eager vLLM worker loaded the official weights and applied
+experimental Torch arithmetic to Qwen4's gated residuals, routed experts,
+GDN, sparse attention and lexical embeddings. It used vLLM's page tables,
+cache storage, indexer and sampler. The separate reference process loaded
+the official weights independently and computed its own routing. Both used
+BF16 attention KV and stable QSA with speculation disabled. BF16 used SSD
+lexical embeddings. FP8 used GPU lexical embeddings, an E4M3 indexer and
+FP32 activation scales.
+
+| Weights | Consumed tokens | Matching top-1 ID | Maximum absolute error | RMS error | Full row byte-identical |
+| --- | ---: | ---: | ---: | ---: | --- |
+| BF16 | 67 | 123 | 0 | 0 | Yes |
+| BF16 | 2,055 | 400 | 0 | 0 | Yes |
+| FP8 | 67 | 123 | 2.39843750 | 0.442875 | No |
+| FP8 | 2,055 | 400 | 2.65234375 | 0.488553 | No |
+
+The BF16 test matched all 248,320 elements in each row. At 67 tokens,
+inputs and outputs also matched at all 81 traced GDN, sparse attention,
+expert-block and lexical-embedding modules. The first GDN layer isolated
+two effects on the same input. Computing the recurrence token by token
+changed 83 BF16 core elements relative to the chunked prefill. The input
+stride to the output projection also affected its BF16 result. The passing
+run used 64-token GDN chunks and contiguous rows for that projection.
+
+The evidence uses fork Python source `20a468bb7`, the installed day-zero
+CUDA extensions, and arithmetic installed through the probe worker extension.
+The public generation path and rebuilt native extensions require separate
+qualification. Worker scripts and raw evidence are under
+`/mnt/fast_cache/work/pcc-qwen4-integration/vllm-bf16-native-precision.xljt0Q`
+on `llm-60`. The commands were `bash run-chunk.sh`, `bash run-medium.sh`
+and `bash run-fp8.sh` from that directory. Inspect
+`{chunk,chunk-medium,fp8-67,fp8-2055}/reference/comparison.json` for the
+four independent comparisons and `chunk/stage-compare.json` for the trace.
+
+### FP8 activation rounding on the rebased branch
+
+The PCC patches rebased cleanly onto upstream `c605d5447`. The Qwen4 loader
+and stable-QSA tests passed on `llm-60` at fork commit `226e8b2cb` using
+the installed CUDA extensions. The 67-token FP8 trace on this revision
+reproduced the previous frontier digest. On the same layer input, every
+GDN, QSA and lexical-embedding module matched the independent evaluator.
+All 40 expert blocks differed, starting with 42,031 of 137,216 BF16 output
+elements in layer zero. Quantizing that block's actual input produced 166
+different E4M3 codes across the 137,216 elements.
+
+The next worker run used explicit FP32 division for the 128-element
+activation groups before rounding to E4M3. All 248,320 short-fixture logits
+then matched Torch exactly. At 2,055 tokens, top-1 still matched (ID 400).
+Maximum error fell to 1.7548828125 and RMS to 0.289570, above the frozen
+limits. Neither run used reference activations or expert selections.
+
+In the same evidence directory, `bash run-fp8-trace.sh` captures the
+short trace, `fp8-activation-quant-detail.log` records the encoding
+comparison, and `bash run-rebased-arithmetic.sh` produces
+`explicit-{67,2055}/reference/comparison.json`. The focused test log is
+`../vllm-rebase-c605d5447.zYJI4y/focus.log`.
