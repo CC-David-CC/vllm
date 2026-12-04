@@ -421,3 +421,11 @@ identify the Python code and rebuilt native extensions. Each fixture has
 GPU tests reproduced every row count from zero through 67 after releasing
 the allocator cache. The measured BF16 expert and GDN prefill operations
 showed no device-to-host copy or host synchronization in `hot-path-profile.log`.
+
+The public eager profile also generated 512 tokens from “The capital of
+France is” for each checkpoint. Separate four-token requests returned
+“ Paris. The capital” and matched the first four tokens of the longer
+requests. The outputs and timings are in `{fp8,bf16}-public-text.json`.
+A fresh worker using optimized arithmetic refused the eager FP8 disk
+checkpoint before restoring its pages. The error and exit-status audit are
+in `mismatch.log` and `mismatch-exit-status`.
