@@ -396,6 +396,15 @@ mean signed difference from the row still left 0.45322 RMS. At 67 tokens,
 227,840 entries exceeded 0.05 and all five top IDs agreed as a set.
 These counts use the stored FP32 rows after verifying both SHA-256 digests.
 
+The effect on token probabilities varied by prompt. Applying softmax in
+FP64 to those same rows at 2,055 tokens gave ID 400 a probability of
+99.99763% in compiled vLLM and 99.99859% in Torch. The largest absolute
+logit difference of 3.0 was on ID 19153. At 67 tokens the top ID also
+agreed, but the probability of ID 10107 was 6.47% in vLLM and 3.52%
+in Torch. Total variation distance (half the sum of the absolute
+probability differences) was 0.00001060 at 2,055 tokens and 0.08317 at
+67 tokens. Qualification still uses the frozen bounds on the raw logits.
+
 Changing the compiled worker's attention cache from NVFP4 to BF16 kept
 the official FP8 weights, E8M0 expert scales, E4M3 indexer, stable block
 selection and MTP-off settings. Torch used the matching KV semantics for
