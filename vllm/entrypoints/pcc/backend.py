@@ -38,8 +38,16 @@ class _ResidentImage:
 
 
 @dataclass(eq=False)
+class _PendingImage:
+    result: dict
+    history: tuple
+
+
+@dataclass(eq=False)
 class _Lease:
     image: _ResidentImage | None = None
+    # A selected-token step keeps its logits on the worker until publication.
+    pending: _PendingImage | None = None
 
 
 class PCCBackend:
@@ -146,6 +154,12 @@ class PCCBackend:
             }
             if not reference:
                 exec_config["numerical_profile"] = execution_profile
+            else:
+                exec_config.update(
+                    state_format=f"vllm-pcc-safetensors-v{CHECKPOINT_VERSION}",
+                    selected_token_protocol="consumed-selected-receipt-v1",
+                    grammar_selection_protocol="finite-mask-argmax-v1",
+                )
             execution_id = _identity(
                 {
                     "model": model_id,
@@ -163,6 +177,7 @@ class PCCBackend:
                 "execution": exec_config,
             }
             self._tokenizer_id = _identity(worker["model_manifest"])
+            self._grammar_tokenizer_hash = None
         except BaseException:
             self.close()
             raise
@@ -236,14 +251,36 @@ class PCCBackend:
             resume_contract=self.profile["execution"]["resume_contract"],
             max_context=self._capacity,
             sampling_protocol=None,
-            selected_token_protocol=None,
-            grammar_selection_protocol=None,
+            selected_token_protocol=self.profile["execution"].get(
+                "selected_token_protocol"
+            ),
+            grammar_selection_protocol=self.profile["execution"].get(
+                "grammar_selection_protocol"
+            ),
             native_residency=True,
             physical_prefix_sharing=True,
         )
 
     def piece(self, token):
         return self._decode_token(token)
+
+    def validate_grammar_engine(self, engine):
+        from context_time_travel.grammar_first import GrammarEngine
+        from context_time_travel.store import IntegrityError
+        from tools.qwen4_tokenizer import Qwen4Tokenizer
+
+        if not isinstance(engine, GrammarEngine):
+            raise ValueError("Expected a PCC grammar engine")
+        if self._grammar_tokenizer_hash is None:
+            tokenizer = Qwen4Tokenizer(self.profile["model_path"])
+            if any(
+                tokenizer.token_bytes(i) != self.piece(i)
+                for i in range(self.vocab_size)
+            ):
+                raise IntegrityError("PCC and vLLM token vocabularies differ")
+            self._grammar_tokenizer_hash = GrammarEngine._tokenizer_hash(tokenizer)
+        if engine.tokenizer_sha256 != self._grammar_tokenizer_hash:
+            raise IntegrityError("Grammar tokenizer differs from the vLLM checkpoint")
 
     def is_eog(self, token):
         return token in self._eos
@@ -259,6 +296,8 @@ class PCCBackend:
             try:
                 yield lease
             finally:
+                if lease.pending is not None:
+                    self._drops.put(lease.pending.result["handle"])
                 del self._leases[lease]
                 lease.image = None
                 self._drain()
@@ -271,23 +310,53 @@ class PCCBackend:
 
     def position(self, lease):
         self._require_lease(lease)
+        if lease.pending is not None:
+            return len(lease.pending.history) - 1
         return -1 if lease.image is None else len(lease.image.history) - 1
 
     def consume(self, lease, ids):
+        self._consume(lease, ids, selected=False)
+
+    def consume_generated(self, lease, ids):  # unref: ignore[unused-method]
+        self._require_lease(lease)
+        if len(ids) != 1 or lease.image is None:
+            raise ValueError("Selected decode requires one token and a consumed source")
+        self._consume(lease, ids, selected=True)
+
+    def choose_legal(self, lease, mask):  # unref: ignore[unused-method]
+        self._require_lease(lease)
+        handle = (
+            lease.pending.result["handle"]
+            if lease.pending
+            else self.export(lease).handle
+        )
+        return self._rpc(PCCWorker.pcc_choose_legal, handle, mask)
+
+    def _consume(self, lease, ids, *, selected):
         from context_time_travel.execution_receipt import tokens_digest
 
         self._require_lease(lease)
         ids = tuple(ids)
-        prior = lease.image
-        history = prior.history if prior else ()
+        prior = lease.pending
+        if prior is not None:
+            handle, history = prior.result["handle"], prior.history
+        elif lease.image is not None:
+            handle, history = lease.image.handle, lease.image.history
+        else:
+            handle, history = None, ()
         if not ids or len(history) + len(ids) > self._capacity:
             raise ValueError("Invalid consumed extension")
-        result = self._rpc(
-            PCCWorker.pcc_consume, prior.handle if prior else None, list(ids)
-        )
-        lease.image = self._image(result, history + ids)
+        result = self._rpc(PCCWorker.pcc_consume, handle, list(ids), selected)
+        if selected:
+            lease.pending = _PendingImage(result, history + ids)
+        else:
+            lease.image = self._image(result, history + ids)
+            lease.pending = None
+        if prior is not None:
+            self._drops.put(prior.result["handle"])
+            self._drain()
         self.last_execution_receipt = {
-            "operator": "direct-decode" if prior else "layer-prefill",
+            "operator": "direct-decode" if handle else "layer-prefill",
             "position": len(history),
             "count": len(ids),
             "tokens_sha256": tokens_digest(ids),
@@ -353,6 +422,11 @@ class PCCBackend:
 
     def export(self, lease):
         self._require_lease(lease)
+        if lease.pending is not None:
+            result, history = lease.pending.result, lease.pending.history
+            result["frontier"] = self._rpc(PCCWorker.pcc_frontier, result["handle"])
+            lease.image = self._image(result, history)
+            lease.pending = None
         if lease.image is None:
             raise ValueError("No consumed vLLM frontier")
         return lease.image
@@ -385,6 +459,9 @@ class PCCBackend:
             lease.image = self._image(result, history)
         else:
             raise ValueError("Unknown PCC image type")
+        if lease.pending is not None:
+            self._drops.put(lease.pending.result["handle"])
+            lease.pending = None
         return lease.image
 
     def serialize(self, lease, state):

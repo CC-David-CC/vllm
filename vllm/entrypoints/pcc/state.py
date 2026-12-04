@@ -170,7 +170,7 @@ def restore(views, rows, state):
         tensor.index_copy_(0, ids, state[f"page_{index}"].to(tensor.device))
 
 
-def run_step(runner, schedule, expected_position):
+def run_step(runner, schedule, expected_position, *, keep_logits_on_device=False):
     runner.execute_model(schedule)
     state = runner.execute_model_state
     batch = state.input_batch
@@ -180,15 +180,13 @@ def run_step(runner, schedule, expected_position):
     assert positions == list(
         range(expected_position, expected_position + batch.num_tokens)
     )
-    logits = (
-        runner.model_state.compute_sample_logits(
-            state.hidden_states[batch.logits_indices]
-        )
-        .float()
-        .cpu()
-        .contiguous()
-    )
-    assert logits.shape == (1, VOCAB_SIZE) and torch.isfinite(logits).all()
+    logits = runner.model_state.compute_sample_logits(
+        state.hidden_states[batch.logits_indices]
+    ).float()
+    if not keep_logits_on_device:
+        logits = logits.cpu().contiguous()
+    if logits.shape != (1, VOCAB_SIZE) or not torch.isfinite(logits).all():
+        raise ValueError("Invalid Qwen4 full-logit frontier")
     output = runner.sample_tokens(None)
     if hasattr(output, "get_output"):
         output = output.get_output()
@@ -197,7 +195,7 @@ def run_step(runner, schedule, expected_position):
         "forward_positions": positions,
         "forward_ids": token_ids,
         "sampled": sampled,
-        "logit_sha256": digest(logits),
+        **({} if keep_logits_on_device else {"logit_sha256": digest(logits)}),
     }
 
 

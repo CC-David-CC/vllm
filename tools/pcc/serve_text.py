@@ -27,11 +27,20 @@ def main():
     parser.add_argument("--store", type=Path, required=True)
     parser.add_argument("--capacity", type=int, required=True)
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--grammar-store", type=Path)
+    parser.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"))
     parser.add_argument("--trust-remote-code", action="store_true")
     args = parser.parse_args()
     key = os.environ.get("PCC_API_KEY")
     if not key:
         parser.error("Set PCC_API_KEY for authenticated text access")
+    if args.grammar_store is not None:
+        from importlib.metadata import version
+
+        from context_time_travel.grammar_first import LLGUIDANCE_VERSION
+
+        if version("llguidance") != LLGUIDANCE_VERSION:
+            parser.error(f"--grammar-store requires llguidance=={LLGUIDANCE_VERSION}")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
 
     profile = {}
@@ -58,20 +67,40 @@ def main():
             k: profile[k] for k in ("model_contract_id", "execution_profile_id")
         }
         adapter = CowAdapter(coordinator)
+        template = (
+            {"reasoning_effort": args.reasoning_effort}
+            if args.reasoning_effort
+            else None
+        )
         text = model_text_adapter(
-            adapter, args.model, model_contract_id=identity["model_contract_id"]
+            adapter,
+            args.model,
+            template,
+            model_contract_id=identity["model_contract_id"],
         )
         workspace = CowWorkspace(
             coordinator.store,
             text.tokenizer,
             root_mode_resolver=text.root_mode_for_projection,
         )
+        catalog = None
+        if args.grammar_store is not None:
+            from serve.cow_grammar_disk import DurableGrammarCatalog
+
+            catalog = stack.enter_context(
+                DurableGrammarCatalog(
+                    args.grammar_store,
+                    text.tokenizer,
+                    profile["execution"]["eos_tokens"],
+                )
+            )
         server = make_server(
             adapter,
             port=args.port,
             api_key=key,
             text_adapter=text,
             workspace=workspace,
+            grammar_catalog=catalog,
             connection_info={
                 **identity,
                 "eos_tokens": profile["execution"]["eos_tokens"],

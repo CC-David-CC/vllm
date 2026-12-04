@@ -23,7 +23,17 @@ from branchwrite.cow_client import (
 
 
 @contextmanager
-def service(directory, model, key, stage, capacity, port=0):
+def service(
+    directory,
+    model,
+    key,
+    stage,
+    capacity,
+    port=0,
+    *,
+    grammar_store=None,
+    reasoning_effort=None,
+):
     log = directory / (stage + ".log")
     args = [
         sys.executable,
@@ -38,6 +48,10 @@ def service(directory, model, key, stage, capacity, port=0):
         str(port),
         "--trust-remote-code",
     ]
+    if grammar_store is not None:
+        args.extend(["--grammar-store", str(grammar_store)])
+    if reasoning_effort is not None:
+        args.extend(["--reasoning-effort", reasoning_effort])
     with (
         log.open("w") as writer,
         subprocess.Popen(
@@ -67,7 +81,7 @@ def service(directory, model, key, stage, capacity, port=0):
                 server.wait()
 
 
-def frontier(store, snapshot):
+def frontier_bytes(store, snapshot):
     envelope = json.loads((store / "checkpoints" / (snapshot + ".json")).read_text())
     manifest = envelope["manifest"]
     assert manifest["logits_count"] == 248320
@@ -77,7 +91,11 @@ def frontier(store, snapshot):
         checkpoint.seek(manifest["state_bytes"])
         row = checkpoint.read()
     assert len(row) == 4 * manifest["logits_count"]
-    return hashlib.sha256(row).hexdigest()
+    return row
+
+
+def frontier(store, snapshot):
+    return hashlib.sha256(frontier_bytes(store, snapshot)).hexdigest()
 
 
 def check_torch_fixture(client, store, fixture):

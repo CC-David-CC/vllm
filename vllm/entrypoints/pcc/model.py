@@ -98,7 +98,7 @@ class PCCBranchingModel(BranchingModel):
     ):
         """Replay the canonical root as prefill and its text extensions as decode."""
         self.store.authorize(snapshot, "materialize")
-        if any(x is not None for x in (artifacts, reencode, grammar_engine)):
+        if artifacts is not None or reencode is not None:
             raise InvalidOperation(
                 "The vLLM reconstruction profile supports text inputs"
             )
@@ -132,7 +132,18 @@ class PCCBranchingModel(BranchingModel):
             if record["model_contract_id"] != self.profile["model_contract_id"]:
                 raise IntegrityError("Snapshot model contract mismatch")
             decoder = controller._validated_state(record["controller"])
-            if decoder.get("status") != "idle" and (
+            if decoder.get("schema") == 2:
+                if grammar_engine is None:
+                    raise InvalidOperation("Reconstruction requires the saved grammar")
+                self.backend.validate_grammar_engine(grammar_engine)
+                if list(grammar_engine.eos_tokens) != execution["eos_tokens"]:
+                    raise InvalidOperation(
+                        "Grammar stop tokens differ from the execution profile"
+                    )
+                grammar_engine.restore(decoder, history)
+            elif grammar_engine is not None:
+                raise InvalidOperation("Plain text reconstruction received a grammar")
+            elif decoder.get("status") != "idle" and (
                 decoder.get("schema") != 1
                 or decoder.get("status") not in ("active", "stopped")
             ):

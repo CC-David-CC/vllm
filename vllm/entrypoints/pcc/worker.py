@@ -146,7 +146,25 @@ class PCCWorker:
             if image is not None:
                 image.pages.release()
 
-    def _pcc_publish(self, request, frontier):
+    def pcc_frontier(self, handle):
+        image = self._pcc_images[handle]
+        image.frontier = image.frontier.cpu().contiguous()
+        self._pcc_frontier_exports += 1
+        return image.frontier.numpy().tobytes()
+
+    def pcc_choose_legal(self, handle, mask):
+        if not isinstance(mask, bytes) or len(mask) != (VOCAB_SIZE + 7) // 8:
+            raise ValueError("Invalid PCC grammar mask")
+        import numpy as np
+
+        row = self._pcc_images[handle].frontier.flatten()
+        bits = np.unpackbits(np.frombuffer(mask, dtype=np.uint8), bitorder="little")
+        if not bits.any():
+            raise ValueError("PCC grammar mask has no legal token")
+        allowed = torch.from_numpy(bits.view(np.bool_)).to(row.device)
+        return row.masked_fill(~allowed, -torch.inf).argmax().item()
+
+    def _pcc_publish(self, request, frontier, *, defer_frontier=False):
         if frontier.dtype != torch.float32 or frontier.shape != (1, VOCAB_SIZE):
             raise ValueError("Invalid consumed frontier")
         tables = self._pcc_manager.get_block_ids(request.request_id)
@@ -156,10 +174,14 @@ class PCCWorker:
             for i, blocks in rows.items()
         )
         handle = uuid4().hex
-        raw = frontier.numpy().tobytes()
+        if defer_frontier:
+            frontier = frontier.clone()
+            raw = None
+        else:
+            raw = frontier.numpy().tobytes()
         owner = ResidentKVSnapshot.take(self._pcc_manager, request)
         self._pcc_images[handle] = _Image(owner, tables, frontier)
-        self._pcc_frontier_exports += 1
+        self._pcc_frontier_exports += int(raw is not None)
         return {
             "handle": handle,
             "count": len(owner.prefix),
@@ -169,7 +191,7 @@ class PCCWorker:
         }
 
     @torch.inference_mode()
-    def pcc_consume(self, parent, ids):
+    def pcc_consume(self, parent, ids, defer_frontier=False):
         image = None if parent is None else self._pcc_images[parent]
         prefix = () if image is None else image.pages.prefix
         if (
@@ -196,7 +218,9 @@ class PCCWorker:
                 request_id=req_id,
             )
             schedule.kv_cache_block_copies = copies
-            logits, actual = run_step(self.model_runner, schedule, pos)
+            logits, actual = run_step(
+                self.model_runner, schedule, pos, keep_logits_on_device=defer_frontier
+            )
             self._pcc_forward_tokens += len(actual["forward_ids"])
             if actual["forward_ids"] != list(tokens):
                 raise RuntimeError("vLLM consumed different IDs from PCC history")
@@ -229,7 +253,7 @@ class PCCWorker:
                     else:
                         allocate(1)
                         frontier = step(history, [token])
-            result = self._pcc_publish(request, frontier)
+            result = self._pcc_publish(request, frontier, defer_frontier=defer_frontier)
             result["chunks"] = chunks
             return result
         finally:
@@ -245,7 +269,7 @@ class PCCWorker:
         state = snapshot(
             self._pcc_views, page_rows(self._pcc_views, image.tables, tables)
         )
-        state["frontier"] = image.frontier
+        state["frontier"] = image.frontier.cpu().contiguous()
         atomic_save(
             Path(path),
             state,
