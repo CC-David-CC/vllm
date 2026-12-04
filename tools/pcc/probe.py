@@ -124,7 +124,6 @@ def run(args):
         gdn_prefill_backend=args.gdn_prefill_backend,
         sparse_indexer_topk_backend=args.indexer_topk,
         hf_config_path=str(args.hf_config.resolve()) if args.hf_config else None,
-        hf_overrides={"architectures": ["Qwen4ExpForConditionalGeneration"]},
         attention_config={"indexer_kv_dtype": args.indexer_dtype},
         kv_cache_dtype=args.cache_dtype,
         engram_config={
