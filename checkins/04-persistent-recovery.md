@@ -422,6 +422,17 @@ and exact commands are in `vllm-reference-weight.mZlxnW/qualify.sh` under
 the same GPU work directory. Its experimental `reference_experts.py`
 has SHA-256 `457bb458ac7455fd1c830b70cf2b8fc4728718916ada45aad09e9aef89a385af`.
 
+On the unchanged reference engine, eight warmed single-token steps took
+36.63 ms each inside the worker. In a second set of eight, CUDA events
+around the model operations raised this to 41.75 ms. Per token, the
+expert layers occupied 18.60 ms on the CUDA stream, residual mixing
+7.82 ms, QSA 7.43 ms, GDN 4.81 ms, residual combination 0.65 ms and PLE
+0.12 ms. These intervals include host submission gaps on the stream.
+`vllm-reference-decode-profile.Zw1HGc/profile_turn.py`, the instrumented
+worker in that directory, and `profile.json` preserve the probe and
+results. The run used MTP off, FP8 weights, a short resident prompt and
+one forced output token per step.
+
 ### Two durable futures in the same store
 
 With the engine at `cf408ba7d`, each reference profile forked the same
