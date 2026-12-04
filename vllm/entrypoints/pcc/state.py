@@ -89,6 +89,15 @@ def profile(runner):
     }
 
 
+def logical_tables(tables):
+    """Number pages by their first logical occurrence, preserving aliases."""
+    ordinals = {0: 0}
+    return [
+        [ordinals.setdefault(block, len(ordinals)) for block in group]
+        for group in tables
+    ]
+
+
 def page_rows(views, tables, saved_tables=None):
     """Return live page IDs in the snapshot's original serialization order."""
     if saved_tables is None:
@@ -123,7 +132,7 @@ def snapshot(views, rows):
     return state
 
 
-def restore(views, rows, state):
+def validate_page_state(views, rows, state):
     expected = {f"page_{index}" for index in rows} | {"frontier"}
     if expected != set(state):
         raise ValueError(
@@ -136,6 +145,10 @@ def restore(views, rows, state):
             raise ValueError(
                 f"Checkpoint page shape or dtype differs for tensor {index}"
             )
+
+
+def restore(views, rows, state):
+    validate_page_state(views, rows, state)
     for index, blocks in rows.items():
         tensor = views.tensors[index].tensor
         ids = torch.tensor(blocks, device=tensor.device)
@@ -201,9 +214,11 @@ def atomic_save(path, state, manifest=None):
     metadata = None
     if manifest is not None:
         encoded = canonical_json(manifest)
+        # safetensors does not guarantee ordering between metadata keys.
         metadata = {
-            "pcc_probe": encoded,
-            "pcc_digest": sha256(encoded.encode()).hexdigest(),
+            "pcc_manifest": canonical_json(
+                {"manifest": manifest, "sha256": sha256(encoded.encode()).hexdigest()}
+            )
         }
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:

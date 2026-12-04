@@ -36,7 +36,7 @@ class _ResidentImage:
         return self.page_bytes + len(self.frontier) * 4 + len(self.history) * 4
 
 
-@dataclass
+@dataclass(eq=False)
 class _Lease:
     image: _ResidentImage | None = None
 
@@ -87,6 +87,7 @@ class PCCBackend:
         self._handles: weakref.WeakValueDictionary[str, _ResidentImage] = (
             weakref.WeakValueDictionary()
         )
+        self._leases: dict[_Lease, int] = {}
         self._closed = False
         try:
             self.native_pid, worker = self._rpc(PCCWorker.pcc_open)
@@ -159,19 +160,23 @@ class PCCBackend:
                 raise
 
     def _image(self, result, history):
-        raw = result["frontier"]
-        if len(raw) != self.vocab_size * 4 or result["count"] != len(history):
-            raise ValueError("Incomplete vLLM consumed frontier")
         handle = result["handle"]
-        image = _ResidentImage(
-            bytes.fromhex(handle),
-            handle,
-            tuple(history),
-            struct.unpack(f"<{self.vocab_size}f", raw),
-            result["page_bytes"],
-        )
-        self._handles[handle] = image
-        weakref.finalize(image, self._drops.put, handle)
+        try:
+            raw = result["frontier"]
+            if len(raw) != self.vocab_size * 4 or result["count"] != len(history):
+                raise ValueError("Incomplete vLLM consumed frontier")
+            image = _ResidentImage(
+                bytes.fromhex(handle),
+                handle,
+                tuple(history),
+                struct.unpack(f"<{self.vocab_size}f", raw),
+                result["page_bytes"],
+            )
+            self._handles[handle] = image
+            weakref.finalize(image, self._drops.put, handle)
+        except BaseException:
+            self._drops.put(handle)
+            raise
         return image
 
     def new_cache(self):  # unref: ignore[unused-method]
@@ -204,18 +209,28 @@ class PCCBackend:
                 raise RuntimeError("Closed vLLM backend")
             self._drain()
             lease = _Lease()
+            self._leases[lease] = threading.get_ident()
             try:
                 yield lease
             finally:
+                del self._leases[lease]
                 lease.image = None
                 self._drain()
 
+    def _require_lease(self, lease):
+        if self._closed or self._leases.get(lease) != threading.get_ident():
+            raise ValueError(
+                "vLLM lease is foreign, inactive or owned by another thread"
+            )
+
     def position(self, lease):
+        self._require_lease(lease)
         return -1 if lease.image is None else len(lease.image.history) - 1
 
     def consume(self, lease, ids):
         from context_time_travel.execution_receipt import tokens_digest
 
+        self._require_lease(lease)
         ids = tuple(ids)
         prior = lease.image
         history = prior.history if prior else ()
@@ -225,7 +240,7 @@ class PCCBackend:
             PCCWorker.pcc_consume, prior.handle if prior else None, list(ids)
         )
         lease.image = self._image(result, history + ids)
-        self.last_execution_receipt = {  # unref: ignore[unused-attribute]
+        self.last_execution_receipt = {
             "operator": "direct-decode" if prior else "layer-prefill",
             "position": len(history),
             "count": len(ids),
@@ -237,6 +252,7 @@ class PCCBackend:
         return self.export(lease).frontier
 
     def export(self, lease):
+        self._require_lease(lease)
         if lease.image is None:
             raise ValueError("No consumed vLLM frontier")
         return lease.image
@@ -244,6 +260,7 @@ class PCCBackend:
     def restore(
         self, lease: _Lease, state: bytes | _ResidentImage, *, history, frontier
     ):
+        self._require_lease(lease)
         history = tuple(history)
         if isinstance(state, _ResidentImage):
             if (
@@ -288,10 +305,13 @@ class PCCBackend:
             self._drain()
             return self._rpc(PCCWorker.pcc_stats)
 
-    def clear_cached_histories(self):  # unref: ignore[unused-method]
-        # History ownership resides in PCC's Store and its checkpoint cache.
+    def release_checkpoints(self):  # unref: ignore[unused-method]
+        # PCC drops its cache entries before requesting native reclamation.
         with self._lock:
             self._drain()
+
+    def clear_cached_histories(self):  # unref: ignore[unused-method]
+        self.release_checkpoints()
 
     def close(self):
         with self._lock:

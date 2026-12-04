@@ -77,3 +77,19 @@ the first four left-branch logit rows. Run `bash nested.sh` in the same
 directory for the `nested-oracle` commands and inspect
 `{bf16,fp8}-2055/nested-oracle.json`. Extended controller failure cases
 remain open.
+
+## Controller lifecycle and shared-store gates
+
+Both qualified runtimes held the same restored parent across two concurrent
+PCC callers. One child stopped on a two-token DFA sequence and the other
+on the official Qwen4 EOS. The idle and stopped paths consumed no additional
+tokens. The parent kept its sampler cursor and full logits, and releasing
+all cache entries returned the native pool to its original free-page count.
+The two `recovery-faults.json` files under `vllm-pcc-api.e6FIQS` contain
+the grammar, stop progress, RNG cursors and worker counters.
+
+PCC's unmodified `scripts/verify.py --gate G0 --no-write` at `8978b45`
+passed all 58 model-free cases. The G1–G5 release runner uses a separate
+frozen native backend profile and oracle. The vLLM fixtures in this
+check-in have their own raw evidence and targeted checks. Cumulative
+G1–G5 certification remains open.

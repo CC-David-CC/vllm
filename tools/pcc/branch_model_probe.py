@@ -10,12 +10,12 @@ import struct
 from concurrent.futures import CancelledError
 from pathlib import Path
 
-from context_time_travel.real import BranchingModel
 from context_time_travel.store import Conflict
 from cow_worker import BRANCHES
 from probe import FIXTURE, write_json
 
 from vllm.entrypoints.pcc.backend import PCCBackend
+from vllm.entrypoints.pcc.model import PCCBranchingModel
 
 
 def row_digest(row):
@@ -145,7 +145,7 @@ def main():
     ]
     backend = PCCBackend(args.model, max(256, args.tokens + 16), trust_remote_code=True)
     try:
-        model = BranchingModel(args.directory / "store", backend, backend.profile)
+        model = PCCBranchingModel(args.directory / "store", backend, backend.profile)
         if args.mode == "capture":
             capture(model, prefix, json.loads(args.oracle.read_text()), args.directory)
         else:

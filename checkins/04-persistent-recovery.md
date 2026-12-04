@@ -129,3 +129,65 @@ The follow-up FP8 activation-rounding experiment at `226e8b2cb` also
 restored both fixture lengths with zero prefix forwards, matching frontier
 bytes, and eight matching continuation rows and tokens. Its results are
 in the same evidence root under `explicit-67` and `explicit-2055`.
+
+## Disk refusal, host parking and atomic branch publication
+
+The PCC controller from `Private_Context_COW` commit `8978b45` ran
+against the vLLM backend at `4bc9f4c6c` on one RTX PRO 6000 Blackwell.
+The starting save contained a 2,055-token prefill, three accepted branch
+tokens, the complete next-token logit row and the sampler at draw three.
+These measurements used the eager BF16 and FP8 text profiles with MTP off.
+Every fault was injected in a private copy of the store.
+
+| Profile | Consumed tokens | Serialized state bytes before the outer frontier | Strict reopen seconds | Park to host seconds | Prefix forwards |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 2,058 | 161,882,424 | 0.380 | 0.449 | 0 |
+| FP8 | 2,058 | 159,445,352 | 0.375 | 0.437 | 0 |
+
+These are single observations after engine startup. Both runtimes refused
+a flipped payload byte, truncated payload, truncated manifest, missing
+manifest, mismatched requested schedule and access from an ungranted
+principal. A save retry also refused a corrupt payload. An ordinary
+request for logits on missing state raised an error. The canonical history,
+sampler, branch head, native image count and free page count survived all
+eight refusal checks, with zero model forwards. Restoring the original
+file, parking its image in host RAM and reading the full logits each
+reproduced the saved frontier.
+
+Four injected exceptions exercised mid-payload write, mid-manifest write,
+durable manifest before branch publication and committed branch before
+acknowledgment. The first three retained the original head. The last one
+advanced its revision once. Retrying the operation returned the same
+receipt twice and left no staging files. Two threads also generated
+independent branches from the same restored snapshot. The token grammar
+and two-token stop sequence stopped one after two tokens. The official EOS
+stopped the other after one. Across both branches the worker forwarded
+exactly three tokens and retained the source controller and logits.
+
+The original commands were `bash env.sh tools/pcc/recovery_probe.py
+bf16-2055 --capacity 2071 --model /mnt/fast_cache/models/Qwen4-35B-A3B`
+and the corresponding `fp8-2055` command with the `-FP8` checkpoint.
+The logs, driver used and complete JSON measurements are in
+`/mnt/fast_cache/work/pcc-qwen4-integration/vllm-pcc-api.e6FIQS`
+on `llm-60`. Each profile has a `recovery-faults.json`. These exception
+tests exercise the running filesystem. Process-death retries and full
+state reconstruction have separate qualification runs.
+
+## Full-state comparison after history reconstruction
+
+The v2 worker envelope uses one canonical metadata field. The previous
+two-field safetensors envelope produced two file hashes in 24 saves of
+identical input tensors. The new writer produced one hash in 24 saves.
+The reader also accepted a valid v1 file and refused an altered v1
+digest. Logical page ordinals preserve aliases across relocation.
+
+With v2, fresh-process disk restore passed for BF16 and FP8 at position
+2,058, including the full frontier, all five remaining continuation rows
+and zero prefix forwards. A separate FP8 reconstruction in a clean
+worker reproduced all 159,445,376 serialized state bytes. The test that
+reconstructed after cancellation and other work in the same process
+found different payload hashes in both profiles. Both still reproduced
+the schedule, controller and full frontier with exactly 2,058 forwards.
+Raw captures, restore receipts and comparison logs are under
+`/mnt/fast_cache/work/pcc-qwen4-integration/vllm-pcc-recovery.hwQYcf`
+on `llm-60`.

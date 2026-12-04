@@ -7,7 +7,7 @@ from hashlib import file_digest, sha256
 
 import torch
 
-CHECKPOINT_VERSION = 1
+CHECKPOINT_VERSION = 2
 VOCAB_SIZE = 248_320
 
 
@@ -26,10 +26,25 @@ def sha256_file(path):
 
 def read_manifest(checkpoint):
     metadata = checkpoint.metadata() or {}
-    encoded = metadata.get("pcc_probe", "")
-    if sha256(encoded.encode()).hexdigest() != metadata.get("pcc_digest"):
+    if "pcc_manifest" in metadata:
+        envelope = json.loads(metadata["pcc_manifest"])
+        if not isinstance(envelope, dict) or set(envelope) != {"manifest", "sha256"}:
+            raise ValueError("Invalid PCC checkpoint envelope")
+        manifest = envelope["manifest"]
+        encoded = canonical_json(manifest)
+        expected = envelope["sha256"]
+        version = CHECKPOINT_VERSION
+    else:
+        encoded = metadata.get("pcc_probe", "")
+        expected = metadata.get("pcc_digest")
+        manifest = json.loads(encoded) if encoded else None
+        version = 1
+    if sha256(encoded.encode()).hexdigest() != expected:
         raise ValueError("Checkpoint manifest digest mismatch")
-    manifest = json.loads(encoded)
-    if not isinstance(manifest, dict) or manifest.get("version") != CHECKPOINT_VERSION:
-        raise ValueError("Missing or unsupported PCC probe checkpoint manifest")
+    if (
+        not isinstance(manifest, dict)
+        or type(manifest.get("version")) is not int
+        or manifest["version"] != version
+    ):
+        raise ValueError("Missing or unsupported PCC checkpoint manifest")
     return manifest

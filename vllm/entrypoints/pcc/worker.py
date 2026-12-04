@@ -23,6 +23,7 @@ from .checkpoint import CHECKPOINT_VERSION, VOCAB_SIZE, digest
 from .state import (
     CacheViews,
     atomic_save,
+    logical_tables,
     new_schedule,
     page_rows,
     profile,
@@ -30,6 +31,7 @@ from .state import (
     restore,
     run_step,
     snapshot,
+    validate_page_state,
 )
 
 
@@ -181,7 +183,10 @@ class PCCWorker:
     @torch.inference_mode()
     def pcc_save(self, handle, path, execution_id):
         image = self._pcc_images[handle]
-        state = snapshot(self._pcc_views, page_rows(self._pcc_views, image.tables))
+        tables = logical_tables(image.tables)
+        state = snapshot(
+            self._pcc_views, page_rows(self._pcc_views, image.tables, tables)
+        )
         state["frontier"] = image.frontier
         atomic_save(
             Path(path),
@@ -191,7 +196,7 @@ class PCCWorker:
                 "profile": self._pcc_profile,
                 "execution_id": execution_id,
                 "prefix": list(image.pages.prefix),
-                "block_ids": image.tables,
+                "block_ids": tables,
                 "tensors": {k: digest(v) for k, v in state.items()},
             },
         )
@@ -208,8 +213,21 @@ class PCCWorker:
             raise ValueError(
                 "PCC checkpoint differs from the requested history, profile or frontier"
             )
-        if not history or len(history) > self._pcc_manager.max_model_len:
-            raise ValueError("Invalid PCC checkpoint length")
+        if not 0 < len(history) <= self._pcc_manager.max_model_len or any(
+            type(token) is not int or not 0 <= token < VOCAB_SIZE for token in history
+        ):
+            raise ValueError("Invalid PCC checkpoint token history")
+        frontier = state["frontier"]
+        if (
+            frontier.dtype != torch.float32
+            or frontier.shape != (1, VOCAB_SIZE)
+            or not frontier.isfinite().all()
+        ):
+            raise ValueError("Invalid PCC checkpoint frontier")
+        saved_tables = manifest["block_ids"]
+        validate_page_state(
+            self._pcc_views, page_rows(self._pcc_views, saved_tables), state
+        )
         params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=1)
         request = Request(uuid4().hex, history, params, pooling_params=None)
         manager = self._pcc_manager
