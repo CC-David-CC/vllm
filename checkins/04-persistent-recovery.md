@@ -224,3 +224,35 @@ from this directory. The two `recovery-faults.json` files contain the original
 and rebuilt hashes, counters and worker PIDs. Four checkpoint I/O tests
 also passed, including a recycled private page initially filled with
 nonzero bytes alongside a shared parent and the null page.
+
+### Cost of initializing private pages
+
+On one RTX PRO 6000, each precision ran the original worker method from
+`c949341ae` and the implementation from `ff68a83ba` in the same loaded
+engine. After one warmup per variant, six alternating pairs timed a
+2,055-token prefill and 12 single-client PCC output tokens from the same
+resident boundary. All timings exclude startup and restore. MTP was off.
+The test verified the generated tokens, final full row, and actual number
+of forwards in every sample. Rates are total tokens divided by total time.
+
+| Profile | Decode before (tokens/s) | Decode after | Change | Prefill before (tokens/s) | Prefill after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP8 | 9.842 | 9.867 | +0.25% | 277.343 | 276.938 |
+| BF16 | 13.788 | 13.769 | −0.13% | 446.007 | 446.595 |
+
+The paired decode changes spanned −1.43% to +2.23% for FP8 and −0.85%
+to +1.30% for BF16. Each profile's `page-speed.json` contains the timing
+samples. `tools/pcc/pcc_page_speed.py` and `pcc_page_speed_worker.py` in
+the evidence directory implement the comparison. This exercise measured
+the per-token PCC branch API in the eager correctness profile.
+
+### Recovery after process death
+
+Both profiles lost their writer and GPU worker once during the payload
+write and again after branch commit but before acknowledgment. The first
+restart observed the old branch and reclaimed the orphan staging file.
+The second restart observed revision one and the published checkpoint.
+It recovered the same receipt twice, using zero model forwards. All three
+processes agreed on the payload hash. Each `crash-recovery.json` in the
+page-audit directory records the three workers, interrupted writers,
+final revision, receipt and forward count.
