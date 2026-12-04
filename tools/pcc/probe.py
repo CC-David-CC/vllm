@@ -87,9 +87,61 @@ def compare(directory):
         )
 
 
-def manifest_prefix_length(path):
-    with safe_open(str(path), framework="pt") as checkpoint:
-        return len(read_manifest(checkpoint)["prefix"])
+def public_generation(engine, directory, prefix):
+    from vllm import SamplingParams
+
+    with safe_open(str(directory / "state.safetensors"), framework="pt") as saved:
+        frontier = saved.get_tensor("frontier")
+        seed = read_manifest(saved)["seed"]
+    continuation = load_file(str(directory / "capture-continuation.safetensors"))
+    capture = json.loads((directory / "capture.json").read_text())
+    expected_tokens = [seed, *(s["sampled"] for s in capture["continuation"])]
+    rows = [frontier, *(continuation[f"step_{i}"] for i in range(CONTINUATION))]
+    params = SamplingParams(
+        temperature=0,
+        ignore_eos=True,
+        max_tokens=len(rows),
+        detokenize=False,
+        logprobs=-1,
+        flat_logprobs=True,
+    )
+    (request,) = engine.generate([{"prompt_token_ids": prefix}], params, use_tqdm=False)
+    (output,) = request.outputs
+    flat = output.logprobs
+    if list(request.prompt_token_ids) != prefix:
+        raise ValueError("Public generation consumed different prompt tokens")
+    if not request.finished or flat is None or len(flat) != len(rows):
+        raise ValueError("Public generation did not return every full logit row")
+    row_hashes = []
+    for i, expected in enumerate(rows):
+        start, end = flat.start_indices[i], flat.end_indices[i]
+        ids = torch.tensor(flat.token_ids[start:end], dtype=torch.long)
+        values = torch.tensor(flat.logprobs[start:end], dtype=torch.float32)
+        if (
+            ids.min() < 0
+            or ids.max() >= VOCAB_SIZE
+            or ids.unique().numel() != VOCAB_SIZE
+        ):
+            raise ValueError(f"Public logit row {i} does not cover the vocabulary")
+        if not torch.equal(
+            values.view(torch.int32), expected.flatten()[ids].view(torch.int32)
+        ):
+            raise ValueError(
+                f"Public raw logits differ from the captured row at step {i}"
+            )
+        measured = torch.empty_like(expected)
+        measured.view(-1).scatter_(0, ids, values)
+        row_hashes.append(digest(measured))
+    if list(output.token_ids) != expected_tokens:
+        raise ValueError("Public greedy tokens differ from the isolated worker")
+    write_json(
+        directory / "public.json",
+        {
+            "prefix_length": len(prefix),
+            "token_ids": list(output.token_ids),
+            "row_sha256": row_hashes,
+        },
+    )
 
 
 def run(args):
@@ -103,8 +155,9 @@ def run(args):
         assert length > 0
         prefix = (FIXTURE * ((length + len(FIXTURE) - 1) // len(FIXTURE)))[:length]
     else:
-        length = manifest_prefix_length(checkpoint)
-        prefix = None
+        with safe_open(str(checkpoint), framework="pt") as saved:
+            prefix = read_manifest(saved)["prefix"]
+        length = len(prefix)
     engine_capacity = max(length + 16, 256)
     engine = LLM(
         model=str(args.model.resolve()),
@@ -113,7 +166,11 @@ def run(args):
         max_model_len=engine_capacity,
         max_num_seqs=1,
         max_num_batched_tokens=engine_capacity,
-        worker_extension_cls="checkpoint_worker.CheckpointWorker",
+        **(
+            {"max_logprobs": -1, "logprobs_mode": "raw_logits"}
+            if args.mode == "public"
+            else {"worker_extension_cls": "checkpoint_worker.CheckpointWorker"}
+        ),
         enable_prefix_caching=False,
         enable_extensible_kv_cache=False,
         num_gpu_blocks_override=64,
@@ -131,8 +188,12 @@ def run(args):
             "disk_offload": args.engram == "disk",
         },
     )
+    if args.mode == "public":
+        public_generation(engine, directory, prefix)
+        return
     (result,) = engine.collective_rpc(
-        "pcc_checkpoint_probe", args=(args.mode, str(checkpoint), prefix)
+        "pcc_checkpoint_probe",
+        args=(args.mode, str(checkpoint), prefix if args.mode == "capture" else None),
     )
     write_json(directory / f"{args.mode}.json", result)
 
@@ -140,7 +201,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for name in ("capture", "reopen"):
+    for name in ("capture", "reopen", "public"):
         command = commands.add_parser(name)
         command.add_argument("directory", type=Path)
         command.add_argument("--model", type=Path, required=True)

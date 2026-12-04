@@ -306,3 +306,41 @@ records separate optimized results in `native-optimized-fp8-{67,2055}`.
 Run `python -m pytest -q tools/pcc/test_torch_reference.py` for the small
 regression fixture. It fails with the previous evaluator and passes with the
 corrected key dtype.
+
+## Public generation and expert matrix shapes
+
+The `public` probe issues a normal `LLM.generate` request for the saved
+token IDs. vLLM returns the complete vocabulary at each position with
+`logprobs_mode="raw_logits"`. The probe verifies that every returned FP32
+value matches the capture at its token ID, including the eight continuation
+rows. Run it after `capture` using the same checkpoint directory and engine
+options.
+
+```bash
+.venv/bin/python tools/pcc/probe.py public "$trial" --model "$model" \
+    --engram disk --moe-backend triton --gdn-prefill-backend triton
+```
+
+On the unmodified model path at `e1ce19a14`, public generation matched all
+nine rows and tokens of the optimized FP8 capture at both fixture lengths.
+The command log is `vllm-reference-arithmetic.1xXvEg/test-stock-public.sh`.
+
+In a BF16 model prototype based on `e1ce19a14` with rebuilt extensions,
+the public request and disk probe agreed on all nine rows and greedy tokens
+at both lengths. The frontier matched independent Torch at both lengths.
+The prototype used PyTorch grouped matrix multiplication on vLLM's loaded
+expert weights. GPU profiling showed that the installed Torch version
+copied the per-expert row counts to the CPU during each grouped multiply.
+
+A second prototype used vLLM's device-side Triton expert projections, with
+the same explicit routing, nonlinearities and BF16 addition order. It passed
+public generation versus capture and exact disk restore at both lengths,
+but failed the independent comparison: maximum/RMS 2.875/0.535033 at
+67 tokens and 2.59375/0.508632 at 2,055. Resolving expert arithmetic while
+keeping routing on the GPU remains part of this check-in.
+
+On `llm-60`, the grouped run is in `vllm-reference-arithmetic.1xXvEg`
+(`generate-public.sh`, `group-prof.log` and `native-bf16-{67,2055}`).
+The Triton run is in `vllm-device-experts.3nT0JT` (`test-device-experts.sh`
+and `bf16-{67,2055}`). Each fixture has independent, restore and public
+results in `reference/comparison.json`, `result.json` and `public.json`.
