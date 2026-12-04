@@ -1,9 +1,10 @@
 # 05 BranchWrite
 
-Partial. Commit `a415ce2e0` connects the vLLM reference worker to PCC's
-HTTP coordinator, text renderer, workspace and disk-backed store. BranchWrite's
-ordinary HTTP client can prepare text, stream greedy output, cancel a request,
-fork a saved head and resume it after the server restarts.
+Partial. Both reference profiles passed authenticated greedy text, grammar
+selection, cancellation, fork and fresh-server continuation. The FP8 profile
+also completed the BranchWrite coding CLI workflow with two verified repairs.
+Image and video remain open. Commit `a415ce2e0` introduced the connection to
+PCC's HTTP coordinator, text renderer, workspace and disk-backed store.
 
 ## Authenticated text
 
@@ -139,10 +140,56 @@ The explicit rebuild with the registered grammar reproduced the entire
 original checkpoint payload digest. The run directory is
 `vllm-grammar-release.Y2v8DC` under the work directory above.
 
+BranchWrite's coding preset explicitly sends zero temperature and Min-P,
+zero top-k and top-p of one. On `54dfa9003`, PCC returned HTTP 409 for
+that request because it uses PCC's sampled controller even at zero
+temperature. vLLM `ea5a83085` and PCC `00ba9de` bind the explicit
+unfiltered greedy settings to the same masked-argmax worker. The
+controller persists the explicit policy and keeps its draw cursor at
+zero. Positive temperature and active sampling filters remain outside
+this profile.
+
+The probe above repeated with `--explicit-greedy` on both checkpoints.
+It checked the partial saved controller (schema 3), CPU token selection,
+all four independent Torch rows, and both terminal hashes in the table.
+Each cold continuation again used five new forwards. Each explicit
+30-position rebuild reproduced the original payload. Results are in
+`vllm-explicit-greedy.gSyRU3/{fp8,bf16}/result.json`.
+
+## Two coding candidates on the FP8 worker
+
+The pinned BranchWrite CLI used the official FP8 checkpoint, MTP off,
+capacity 6,144, explicit greedy settings and reasoning effort off.
+The granted project had a subtraction bug in `calculator.py` and two
+unchanged unit tests. The CLI read files, edited two private workspaces,
+ran the permitted test command and selected the first verified candidate.
+An independent invocation of the same tests passed in both workspaces.
+The first used `return a + b` and the second used `return sum((a, b))`.
+The source project retained its original subtraction.
+
+The first CLI invocation stopped at its intentional 80-step budget, with
+exit code 3 and status `step_budget_exhausted`. The test driver initially
+treated that exit code as a failure. The continuation used the saved
+workflow, its existing journals and a fresh authenticated server on the
+same port and execution profile. It finished with status `complete` and both
+candidates verified. All five pre-restart and all three post-restart model
+calls forwarded exactly the newly appended and generated positions. The
+first post-restart call added 643 positions to a 2,048-position source.
+The two candidates finished at 3,378 and 3,365 positions.
+
+The `workflow` subdirectory under `vllm-explicit-greedy.gSyRU3` holds
+the CLI arguments and fixture in `qualification.py`, the fresh-server
+continuation in `resume_qualification.py` and the per-request counter
+comparison in `forward-audit.json`. A new run uses `branchwrite connect`,
+`branchwrite code` with `--explore --thinking off --instructions compact
+--max-steps 80 --select-candidate first`, the two approach strings and
+the `python3 -m unittest -q` verification command. After restarting the
+server, run `branchwrite resume "$STATE" --max-steps 450`.
+
 ## Open scope
 
-Tool-based coding and selection between independently verified repairs
-require a separate BranchWrite CLI workflow.
+The two-candidate coding workflow has been exercised on FP8. The BF16
+result covers constrained text through the authenticated client.
 Image and video admission are disabled on the vLLM text worker. Each
 needs its encoder, native input state, independent reference and restart
 evidence.
