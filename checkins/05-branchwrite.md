@@ -3,7 +3,8 @@
 Partial. Both reference profiles passed authenticated greedy text, grammar
 selection, cancellation, fork and fresh-server continuation. The FP8 profile
 also completed the BranchWrite coding CLI workflow with two verified repairs.
-Image and video remain open. Commit `a415ce2e0` introduced the connection to
+Still-image tests have reached the vLLM worker. Authenticated image and
+video requests remain open. Commit `a415ce2e0` introduced the connection to
 PCC's HTTP coordinator, text renderer, workspace and disk-backed store.
 
 ## Authenticated text
@@ -186,10 +187,80 @@ comparison in `forward-audit.json`. A new run uses `branchwrite connect`,
 the `python3 -m unittest -q` verification command. After restarting the
 server, run `branchwrite resume "$STATE" --max-steps 450`.
 
+## Retained still image in the vLLM worker
+
+At `d46124626`, the reference profile accepts the 64 embeddings from
+PCC's existing 256 × 256 synthetic image. The merged grid is 8 × 8 and
+begins at logical position 17. Each image row has a temporal, height and
+width coordinate. Logical sequence positions determine causal visibility
+and which four-token groups have closed. The three image coordinates
+determine the rotary embedding. The first text position after the
+103-token prompt has logical index 103 and rotary coordinates (47, 47, 47).
+The longer fixture appends the first 1,952 tokens of check-in 02's
+repeating fixture to the same prompt, crossing the 2,048-token sparse
+attention threshold.
+
+The negative control enabled image input with the previous attention
+arithmetic. On the short FP8 prompt it selected token 1919. Independent
+Torch selected 760. The full-row difference was 13.125 maximum and
+2.03572 RMS. Using logical visibility and all three rotary axes reproduced
+the independent 248,320 logits exactly on both short runs.
+
+The capture used vLLM's native image embedding cache and model state.
+The independent Transformers decoder used the same hash-verified PCC
+embedding, the original placeholder IDs for the lexical layers and
+Transformers' own three-axis positions. A fresh worker opened the disk
+file with the original grid binding, consumed zero prefix tokens and
+continued for eight steps. Ordinary `LLM.generate` separately accepted
+the embedding through its public API. All four public replays matched the
+worker's frontier and eight subsequent full rows byte for byte. This
+experiment measures language execution from retained encoder output.
+The binding checks rejected an incorrect digest, a 4 × 16 declaration
+for the 8 × 8 embedding, a replaced placeholder and a shifted offset.
+
+| Weights | Positions | Original vs. Torch max / RMS | Disk bytes | Restored vs. original max / RMS |
+| --- | ---: | ---: | ---: | ---: |
+| FP8 | 103 | 0 / 0 | 136,805,856 | 0 / 0 |
+| BF16 | 103 | 0 / 0 | 138,894,760 | 0 / 0 |
+| FP8 | 2,055 | 0.765625 / 0.147672 | 159,445,512 | 0 / 0 |
+| BF16 | 2,055 | 0 / 0 | 161,882,584 | 0 / 0 |
+
+The original long FP8 prefill exceeded the frozen 0.05 maximum and
+0.005 RMS limits. Its ordered top five still matched Torch. At the long
+frontier, both precisions resumed at rotary coordinates (1999, 1999, 1999).
+With the same source, the authenticated text probe reproduced the four
+frozen independent rows at 67 and 2,055 tokens. Each restarted server
+reproduced the eight-token warm fork with eight new forwards. The six
+cache I/O and Torch reference tests and PCC's 58 G0 cases also passed.
+
+Use the check-in 02 environment on `llm-60` with PCC's
+`experimental/branching_context/src` on `PYTHONPATH`. In
+`/mnt/fast_cache/work/pcc-qwen4-integration/vllm-mixed-qsa.LD1ahs`,
+`disk.sh` runs the short fixture and `long.sh` constructs and runs the
+long fixture. The commands below reproduce the short FP8 arm. For BF16,
+use the BF16 checkpoint, `--engram disk` and `--indexer-dtype auto`.
+
+```bash
+export VLLM_USE_DEEP_GEMM_E8M0=0
+model=/mnt/fast_cache/models/Qwen4-35B-A3B-FP8
+embedding=/mnt/fast_cache/work/pcc-qwen4-integration/qwen4-vision-probe.3KQ6Yb/native.sve
+fixture=tools/pcc/fixtures/qwen4-image.json
+trial=$(mktemp -d)
+flags=(--model "$model" --engram gpu --indexer-dtype fp8 --moe-backend triton
+       --gdn-prefill-backend triton --reference-arithmetic)
+.venv/bin/python tools/pcc/probe.py capture "$trial" "${flags[@]}" \
+    --image-fixture "$fixture" --embedding "$embedding"
+.venv/bin/python tools/pcc/probe.py reopen "$trial" "${flags[@]}"
+.venv/bin/python tools/pcc/probe.py public "$trial" "${flags[@]}" --embedding "$embedding"
+.venv/bin/python tools/pcc/probe.py check "$trial"
+.venv/bin/python tools/pcc/torch_reference.py "$trial/state.safetensors" \
+    --model "$model" --embedding "$embedding" --output "$trial/independent"
+```
+
 ## Open scope
 
 The two-candidate coding workflow has been exercised on FP8. The BF16
 result covers constrained text through the authenticated client.
-Image and video admission are disabled on the vLLM text worker. Each
-needs its encoder, native input state, independent reference and restart
-evidence.
+The authenticated vLLM service currently advertises text input. Image
+upload, a new image on a restored branch, and video need end-to-end
+BranchWrite evidence.
