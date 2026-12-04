@@ -96,11 +96,53 @@ python tools/pcc/branchwrite_text_probe.py "$OUT" --model "$MODEL" \
     --reference-fixtures "$SHORT_FIXTURE" "$LONG_FIXTURE"
 ```
 
+## Constrained text across a restart
+
+vLLM `54dfa9003` and PCC `5ce7c60` use PCC's existing grammar catalog,
+token mask and persistent parser state. Enable the catalog with
+`serve_text.py --grammar-store DIR`. The reference worker chooses the
+highest raw logit among the legal token IDs and acknowledges the exact ID
+it consumed. The coordinator can stream each token while its full logit
+row stays on the worker until the turn ends. The optional catalog uses
+`llguidance==1.9.1` and the checkpoint's tokenizer and stop IDs.
+
+The probe registers a grammar with two colors and ten possible digits.
+It compares an uninterrupted answer, a warm fork after two generated
+tokens, and a continuation from the same point after restarting the server.
+It also checks cancellation, refusing a different grammar on resume, and
+agreement with a CPU grammar chooser on the raw partial row. A third worker
+opens a copy of the canonical history with the numerical checkpoints omitted
+to exercise the separate, explicit reconstruction path.
+
+```bash
+python tools/pcc/branchwrite_grammar_probe.py "$OUT" --model "$MODEL" \
+    --reference-fixtures "$SHORT_FIXTURE" "$LONG_FIXTURE"
+```
+
+Both reference profiles passed on `llm-60` with capacity 2,071 and
+speculation off. Both matched the independent Torch rows at 67 and 2,055
+tokens. Both produced “red number 7 confirmed”. Resuming after two tokens
+took five new forwards, including the final stop token, with zero prefix
+forwards. The warm fork exported one full row and the fresh server exported
+two. Both matched the uninterrupted terminal logits and recovered the saved
+parser state. Cancellation and a mismatched grammar left their source heads
+intact.
+
+| Profile | Terminal full-logit SHA-256 | Explicit reconstruction forwards |
+| --- | --- | ---: |
+| FP8 | `28dbf619f3c0ebdc5db1818df95e97d8d886fb52f2e3c47940b29dde347ca556` | 30 |
+| BF16 | `3241c38e7ad1f509611bfa10185768d863a1b85840623f36c7ea30c681df09f0` | 30 |
+
+In each reconstruction store, strict restore of the missing checkpoint and
+a rebuild without the required grammar both refused before any forward.
+The explicit rebuild with the registered grammar reproduced the entire
+original checkpoint payload digest. The run directory is
+`vllm-grammar-release.Y2v8DC` under the work directory above.
+
 ## Open scope
 
-The client workflow above covers greedy text. Inline grammar selection,
-tool-based coding and choosing between two independently tested repairs
-remain open. PCC's controller admission for direct-decode grammar requests
-currently names its Strata backend. Image and video admission are disabled
-on this text worker. Each needs a bound encoder, native input state and
-its own reference and restart evidence.
+Tool-based coding and selection between independently verified repairs
+require a separate BranchWrite CLI workflow.
+Image and video admission are disabled on the vLLM text worker. Each
+needs its encoder, native input state, independent reference and restart
+evidence.
