@@ -83,3 +83,27 @@ Evidence is under `/mnt/fast_cache/work/pcc-qwen4-integration` on `llm-60`.
 The probe refused a copy with one corrupt cache-page byte. Production
 scheduler admission, PCC transaction and controller integration, explicit
 reconstruction, and MTP recovery are pending.
+
+## Reusing pages in a different order
+
+The first relocation test moved each physical page by the same offset.
+It did not exercise a change in allocation order. A second test reused
+the original 2,055-token checkpoints after reversing vLLM's free page queue.
+The seven source pages numbered 1 through 7. Their logical positions now
+mapped to physical pages 63 through 57. The old restore sorted both tables
+independently and wrote six of seven BF16 pages to the wrong logical positions.
+A physical readback in that same sorted order had passed.
+
+The probe now translates saved IDs to live IDs by cache group and logical
+position, validates aliases and null pages, and copies the original serialized
+rows to those destinations. Both original checkpoint files reopened in new
+workers. Both matched all 248,320 frontier logits, forwarded only positions
+2,055 through 2,062, and reproduced all eight continuation rows and tokens.
+The comparison checks the actual logit files against the worker digests.
+This test exercises the fork's Python source with the installed CUDA libraries.
+
+On `llm-60`, `vllm-page-relocation.F5Gpm2/before/page-audit.json` records
+the failing logical-page comparisons. From that directory, `run-after.sh`
+records the two fresh-process invocations. Their outputs are `bf16/result.json`
+and `fp8/result.json`. The `reopen` command in the reproduction above now
+uses the reversed allocation.

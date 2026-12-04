@@ -6,7 +6,8 @@ import argparse
 import json
 from pathlib import Path
 
-from checkpoint_worker import CONTINUATION, VOCAB_SIZE, read_manifest
+import torch
+from checkpoint_worker import CONTINUATION, VOCAB_SIZE, digest, read_manifest
 from safetensors import safe_open
 from safetensors.torch import load_file
 
@@ -33,13 +34,22 @@ def compare(directory):
     for step, (before, after) in enumerate(
         zip(capture["continuation"], reopen["continuation"], strict=True)
     ):
-        difference = reference[f"step_{step}"] - restored[f"step_{step}"]
+        original = reference[f"step_{step}"]
+        reopened = restored[f"step_{step}"]
+        for tensor, record in ((original, before), (reopened, after)):
+            if tensor.shape != (1, VOCAB_SIZE) or tensor.dtype != torch.float32:
+                raise ValueError(f"Invalid full logit row at continuation step {step}")
+            if digest(tensor) != record["logit_sha256"]:
+                raise ValueError(f"Logit evidence digest mismatch at step {step}")
+        difference = original - reopened
         diagnostic.append(
             {
                 "position": length + step,
                 "same_forward_ids": before["forward_ids"] == after["forward_ids"],
                 "same_sampled_ids": before["sampled"] == after["sampled"],
-                "same_logit_bytes": before["logit_sha256"] == after["logit_sha256"],
+                "same_logit_bytes": torch.equal(
+                    original.view(torch.uint8), reopened.view(torch.uint8)
+                ),
                 "max_abs": float(difference.abs().max()),
                 "rms": float(difference.square().mean().sqrt()),
             }

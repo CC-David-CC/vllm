@@ -114,21 +114,37 @@ def allocate(runner, prefix, params, displaced):
         enable_caching=False,
     )
     if displaced:
-        manager.block_pool.get_new_blocks(16)
+        pool = manager.block_pool
+        blocks = pool.get_new_blocks(pool.get_num_free_blocks())
+        pool.free_blocks(reversed(blocks))
     request = Request(REQUEST_ID, prefix, params, pooling_params=None)
     assert manager.allocate_slots(request, len(prefix) + CONTINUATION) is not None
     return manager.get_block_ids(REQUEST_ID), manager.take_new_block_ids()
 
 
-def page_rows(views, tables):
-    """Find the physical pages occupied by each group, preserving aliases."""
+def page_rows(views, tables, saved_tables=None):
+    """Return live page IDs in the snapshot's original serialization order."""
+    if saved_tables is None:
+        saved_tables = tables
     rows = defaultdict(set)
-    assert len(views.group_data_refs) == len(tables)
-    for refs, blocks in zip(views.group_data_refs, tables, strict=True):
+    relocation = {0: 0}
+    for refs, saved, live in zip(
+        views.group_data_refs, saved_tables, tables, strict=True
+    ):
         assert refs, "A live cache group has no offloader page views"
+        for source, target in zip(saved, live, strict=True):
+            if type(source) is not int or source < 0 or (source == 0) != (target == 0):
+                raise ValueError("Invalid saved page ID or mismatched null page")
+            if relocation.setdefault(source, target) != target:
+                raise ValueError("One saved page maps to multiple live pages")
         for ref in refs:
-            rows[ref.tensor_idx].update(block for block in blocks if block)
-    return {index: sorted(blocks) for index, blocks in rows.items()}
+            rows[ref.tensor_idx].update(block for block in saved if block)
+    if len(set(relocation.values())) != len(relocation):
+        raise ValueError("Multiple saved pages map to one live page")
+    return {
+        index: [relocation[block] for block in sorted(blocks)]
+        for index, blocks in rows.items()
+    }
 
 
 def snapshot(views, rows):
@@ -318,7 +334,9 @@ class CheckpointWorker:
             temperature=0.0, max_tokens=CONTINUATION + 1, ignore_eos=True
         )
         tables, zero_ids = allocate(runner, prefix, params, displaced=mode == "reopen")
-        rows = page_rows(views, tables)
+        rows = page_rows(
+            views, tables, manifest["block_ids"] if mode == "reopen" else None
+        )
         result = {
             "pid": os.getpid(),
             "tables": tables,
@@ -348,11 +366,6 @@ class CheckpointWorker:
                 ),
             )
         else:
-            assert all(
-                left == 0 == right or left > 0 and right > 0 and left != right
-                for before, after in zip(manifest["block_ids"], tables, strict=True)
-                for left, right in zip(before, after, strict=True)
-            )
             frontier = state["frontier"]
             if frontier.shape != (1, VOCAB_SIZE) or frontier.dtype != torch.float32:
                 raise ValueError("Invalid checkpoint frontier shape or dtype")
