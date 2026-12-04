@@ -1,9 +1,11 @@
 # 02 Text inference
 
-Status pending. The optimized BF16 and FP8 profiles exceed the independent
-full-logit limits. Experimental arithmetic matched independent Torch byte
-for byte on both fixtures for both checkpoints. The deployable arithmetic
-path is still under qualification.
+The single-sequence eager reference profile passed the text inference
+gates on both official checkpoints at 67 and 2,055 tokens. Every
+independent full-logit frontier, fresh-process continuation and public
+generation row matched byte for byte. The optimized BF16 and FP8 profiles
+still exceed the independent numerical limits. See the measured profile
+and reproduction commands at the end of this check-in.
 
 The vLLM worker records all 248,320 raw logits before sampler masking. Tests
 must use the same official checkpoint, consumed token IDs, precision, cache
@@ -344,3 +346,78 @@ On `llm-60`, the grouped run is in `vllm-reference-arithmetic.1xXvEg`
 The Triton run is in `vllm-device-experts.3nT0JT` (`test-device-experts.sh`
 and `bf16-{67,2055}`). Each fixture has independent, restore and public
 results in `reference/comparison.json`, `result.json` and `public.json`.
+
+## Eager reference arithmetic through the public engine
+
+The model option is `--additional-config '{"qwen4_reference_arithmetic":true}'`
+at commit `2c233c349` on upstream `98c7ff973`. The GPU run used the
+pre-rebase commit `085e4d14c`. The upstream change added the NUMA wrapper
+to wheel packaging. SHA-256 verification matched the tested model and
+checkpoint sources after the rebase.
+The upstream engine loads the official weights, schedules the request and
+samples its tokens. The model uses the native PLE lookup, sparse indexer,
+cache allocation and cache writes. It computes the Qwen4 residual, GDN,
+routed and shared expert, and sparse attention operations at the reference's
+rounding boundaries. The FP8 profile stores the routed weights as E4M3,
+rounds activation groups to E4M3 using FP32 scales, and evaluates the
+dequantized expert projections in FP32. Both profiles use BF16 attention KV.
+
+Per-expert row counts can change which cuBLAS multiplication runs and how
+its output rounds. The eager profile selects each expert's unpadded matrix
+shape on the GPU. Its two reusable graph trees serve every decoder layer.
+The CUDA graphs retain their child captures and cuBLAS workspace streams
+for the model's lifetime.
+
+The measured scope is one eager text sequence, a single prefill, greedy
+single-token decode, one Blackwell GPU and MTP off. FP8 uses GPU PLE and an
+E4M3 indexer. BF16 uses disk-backed PLE and a BF16 indexer. Both use stable
+QSA block ordering. The independent reference ran Transformers 5.24.1
+and Torch 2.14.0+cu132, reading the original shards. Each comparison used
+the previously frozen maximum error of 0.05 and RMS error of 0.005.
+
+Independent Torch and vLLM produced identical bytes across all 248,320
+FP32 logits for each measured frontier.
+
+| Checkpoint | Prefix tokens | Max / RMS error | Restored prefix forwards | Exact new rows | Exact public rows |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 67 | 0 / 0 | 0 | 8 | 9 |
+| BF16 | 2,055 | 0 / 0 | 0 | 8 | 9 |
+| FP8 | 67 | 0 / 0 | 0 | 8 | 9 |
+| FP8 | 2,055 | 0 / 0 | 0 | 8 | 9 |
+
+For each fixture, capture and reopen run in separate OS processes. The
+public generation process uses ordinary `LLM.generate` with the prompt IDs
+and raw logits. Its nine greedy token IDs and all nine full rows must match
+the capture, including the stored frontier. On restore the first forward
+consumes the new token at position 67 or 2,055.
+
+Run the following against the pinned checkout on `llm-60` with its rebuilt
+CUDA libraries. Use the same profile arguments for capture, reopen and
+public generation.
+
+```bash
+export PYTHONPATH="$PWD/tools/pcc${PYTHONPATH:+:$PYTHONPATH}"
+export VLLM_USE_DEEP_GEMM_E8M0=0
+trial=$(mktemp -d)
+model=/mnt/fast_cache/models/Qwen4-35B-A3B-FP8
+profile=(--model "$model" --engram gpu --indexer-dtype fp8
+         --moe-backend triton --gdn-prefill-backend triton --reference-arithmetic)
+.venv/bin/python tools/pcc/probe.py capture "$trial" "${profile[@]}" --tokens 2055
+.venv/bin/python tools/pcc/torch_reference.py "$trial/state.safetensors" \
+    --model "$model" --output "$trial/reference"
+.venv/bin/python tools/pcc/probe.py reopen "$trial" "${profile[@]}"
+.venv/bin/python tools/pcc/probe.py check "$trial"
+.venv/bin/python tools/pcc/probe.py public "$trial" "${profile[@]}"
+```
+
+For BF16, use the official BF16 model directory, `--engram disk` and
+`--indexer-dtype auto`. Replace `--tokens 2055` with `--tokens 67` for the
+short fixture. The evidence directory on `llm-60` is
+`/mnt/fast_cache/work/pcc-qwen4-integration/vllm-strict-public.5ENJb5`.
+The four joined results are in `qualification-summary.json`.
+Its `verified-source.log`, `strict-source.commit` and `verified-native.json`
+identify the Python code and rebuilt native extensions. Each fixture has
+`reference/comparison.json`, `result.json` and `public.json`. Two focused
+GPU tests reproduced every row count from zero through 67 after releasing
+the allocator cache. The measured BF16 expert and GDN prefill operations
+showed no device-to-host copy or host synchronization in `hot-path-profile.log`.
