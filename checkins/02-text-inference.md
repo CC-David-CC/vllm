@@ -198,3 +198,22 @@ The measurements are in `vllm-upstream-qwen4.Vurq6Y/pilot-results`.
 Each fixture has a captured vLLM frontier and its own independent Torch
 row and report. Run `bash test-upstream.sh pilot` in that evidence directory's
 parent to repeat the comparison.
+
+The upstream loader test and the PCC stable-order regression both passed
+on the rebased Python source at `20a468bb7` with the installed libraries.
+The result is in `vllm-rebased-qualification.A2u2EL/pilot-results/focused-tests.log`.
+On the merged-code pilot, both 2,055-token captures also reopened in fresh
+workers with zero prefix forwards and eight byte-identical continuation rows.
+
+The open [canonical sparse top-k PR](https://github.com/vllm-project/vllm/pull/67044)
+implements the same tie break and visits selected blocks in ascending
+position order. An isolated GPU test used its Triton post-pass at
+`888843e723312abcd174a56bbfc7607ab5b0e4e2` after vLLM's automatic
+selection. On tied finite scores, every output slot matched the PCC
+Torch selector for all three tested shapes, including empty and partial
+rows. For one row of 544 columns and 513 visible blocks, the automatic
+selection plus the PR's post-pass took 40.3 µs median. The PCC selector
+took 75.9 µs, and automatic selection alone took 6.9 µs. This measurement
+covers the selection kernel calls. The PCC qualification probe still uses
+the Torch implementation by default. The harness and results are in
+`vllm-upstream-topk.hNdhLv/{check-topk.py,topk-result.json}` on `llm-60`.
