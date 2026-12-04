@@ -132,7 +132,20 @@ class PCCBranchingModel(BranchingModel):
             if record["model_contract_id"] != self.profile["model_contract_id"]:
                 raise IntegrityError("Snapshot model contract mismatch")
             decoder = controller._validated_state(record["controller"])
-            if decoder.get("schema") == 2:
+            if decoder.get("schema") == 3:
+                from context_time_travel.min_p import supports_policy
+
+                if decoder["policy"]["eos_tokens"] != execution[
+                    "eos_tokens"
+                ] or not supports_policy(
+                    execution.get("sampling_protocol"), decoder["policy"]
+                ):
+                    raise InvalidOperation(
+                        "Saved sampler differs from the vLLM profile"
+                    )
+            if decoder.get("constraint") is not None:
+                if decoder["schema"] not in (2, 3):
+                    raise InvalidOperation("Unsupported vLLM grammar controller")
                 if grammar_engine is None:
                     raise InvalidOperation("Reconstruction requires the saved grammar")
                 self.backend.validate_grammar_engine(grammar_engine)
@@ -143,6 +156,16 @@ class PCCBranchingModel(BranchingModel):
                 grammar_engine.restore(decoder, history)
             elif grammar_engine is not None:
                 raise InvalidOperation("Plain text reconstruction received a grammar")
+            elif decoder.get("schema") == 3:
+                from context_time_travel.sampled_controller import PlainSamplingSession
+
+                PlainSamplingSession.restore(
+                    decoder,
+                    history,
+                    self.backend.vocab_size,
+                    self.backend.piece,
+                    self.backend.is_eog,
+                )
             elif decoder.get("status") != "idle" and (
                 decoder.get("schema") != 1
                 or decoder.get("status") not in ("active", "stopped")

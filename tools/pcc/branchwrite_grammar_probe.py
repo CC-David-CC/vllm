@@ -66,6 +66,7 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--reference-fixtures", type=Path, nargs=2, required=True)
+    parser.add_argument("--explicit-greedy", action="store_true")
     args = parser.parse_args()
     directory = args.directory.resolve()
     directory.mkdir(mode=0o700)
@@ -114,15 +115,30 @@ def main():
         ).receipt.branch
         full_branch = client.fork(root.name, root.tip, "uninterrupted", "full-fork")
         cancel_branch = client.fork(root.name, root.tip, "cancelled", "cancel-fork")
+        settings = (
+            dict(temperature=0, min_p=0, top_k=0, top_p=1)
+            if args.explicit_greedy
+            else None
+        )
         full = client.answer(
-            full_branch.name, full_branch.revision, "full", 32, grammar_state=state
+            full_branch.name,
+            full_branch.revision,
+            "full",
+            32,
+            grammar_state=state,
+            settings=settings,
         )
         assert full.answer["grammar_complete"] and full.answer["stopped"]
         assert regex.fullmatch(
             r"(red|green) number [0-9] confirmed", full.answer["text"]
         )
         part = client.answer(
-            root.name, root.revision, "partial", 2, grammar_state=state
+            root.name,
+            root.revision,
+            "partial",
+            2,
+            grammar_state=state,
+            settings=settings,
         )
         assert len(part.answer["tokens"]) == 2 and not part.answer["grammar_complete"]
         head = part.receipt.branch
@@ -175,7 +191,19 @@ def main():
             engine = catalog.resolve(controller=saved).engine
             session = engine.restore(saved, store.lineage(head.tip)[1])
             scores = struct.unpack("<248320f", frontier_bytes(store_path, head.tip))
-            assert session.choose(scores) == warm.answer["tokens"][0]
+            if args.explicit_greedy:
+                from context_time_travel.min_p import choose
+
+                def select(mask, temperature, min_p, draw):
+                    return choose(
+                        scores, mask, temperature=temperature, min_p=min_p, draw53=draw
+                    )["token"]
+
+                assert saved["schema"] == 3 and saved["next_draw"] == 0
+                token = session._choose_min_p(select)
+            else:
+                token = session.choose(scores)
+            assert token == warm.answer["tokens"][0]
         row = frontier(store_path, full.receipt.snapshot)
         assert frontier(store_path, warm.receipt.snapshot) == row
         assert part.answer["tokens"] + warm.answer["tokens"] == full.answer["tokens"]
@@ -203,6 +231,7 @@ def main():
             execution_profile_id=ready["execution_profile_id"],
             torch_rows=torch_rows,
             llguidance=registration["llguidance_version"],
+            controller_schema=saved["schema"],
             full_row_sha256=row,
             tokens=full.answer["tokens"],
             text=full.answer["text"],

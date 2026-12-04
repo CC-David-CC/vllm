@@ -159,6 +159,7 @@ class PCCBackend:
                     state_format=f"vllm-pcc-safetensors-v{CHECKPOINT_VERSION}",
                     selected_token_protocol="consumed-selected-receipt-v1",
                     grammar_selection_protocol="finite-mask-argmax-v1",
+                    sampling_protocol="finite-mask-argmax-v1",
                 )
             execution_id = _identity(
                 {
@@ -250,7 +251,7 @@ class PCCBackend:
             state_format=f"vllm-pcc-safetensors-v{CHECKPOINT_VERSION}",
             resume_contract=self.profile["execution"]["resume_contract"],
             max_context=self._capacity,
-            sampling_protocol=None,
+            sampling_protocol=self.profile["execution"].get("sampling_protocol"),
             selected_token_protocol=self.profile["execution"].get(
                 "selected_token_protocol"
             ),
@@ -331,6 +332,23 @@ class PCCBackend:
             else self.export(lease).handle
         )
         return self._rpc(PCCWorker.pcc_choose_legal, handle, mask)
+
+    def sample_legal(  # unref: ignore[unused-method]
+        self, lease, mask, temperature, min_p, draw53, *, top_k=0, top_p=1.0
+    ):
+        if self.profile["execution"].get(
+            "sampling_protocol"
+        ) != "finite-mask-argmax-v1" or (temperature, min_p, draw53, top_k, top_p) != (
+            0,
+            0,
+            0,
+            0,
+            1,
+        ):
+            raise ValueError(
+                "The vLLM reference sampler requires unfiltered greedy settings"
+            )
+        return self.choose_legal(lease, mask)
 
     def _consume(self, lease, ids, *, selected):
         from context_time_travel.execution_receipt import tokens_digest
