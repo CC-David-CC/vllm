@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import vllm
-from vllm import LLM
+from vllm import LLM, envs
+from vllm.platforms import current_platform
 
 from .checkpoint import VOCAB_SIZE, canonical_json, sha256_file
 from .worker import PCCWorker
@@ -46,13 +47,34 @@ class PCCBackend:
 
     vocab_size = VOCAB_SIZE
 
-    def __init__(self, model: Path, capacity: int, *, trust_remote_code: bool = False):
+    def __init__(
+        self,
+        model: Path,
+        capacity: int,
+        *,
+        trust_remote_code: bool = False,
+        execution_profile: str = "reference",
+    ):
         from context_time_travel.execution_receipt import DIRECT_RESUME_CONTRACT
 
         if type(capacity) is not int or capacity <= 0:
             raise ValueError("PCC capacity must be positive")
+        if execution_profile not in ("reference", "experimental-blackwell-fp8"):
+            raise ValueError(f"Unknown PCC execution profile {execution_profile!r}")
+        reference = execution_profile == "reference"
         model = Path(model).resolve(strict=True)
         config = json.loads((model / "config.json").read_text())
+        fp8 = "quantization_config" in config
+        if not reference and not (
+            config.get("quantization_config", {}).get("quant_method") == "fp8"
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and envs.VLLM_USE_DEEP_GEMM_E8M0
+        ):
+            raise ValueError(
+                "The Blackwell FP8 profile requires FP8 weights, SM120 and "
+                "VLLM_USE_DEEP_GEMM_E8M0=1"
+            )
         self._text = config["text_config"]
         self._capacity = capacity
         index = json.loads((model / "model.safetensors.index.json").read_text())
@@ -60,7 +82,6 @@ class PCCBackend:
             name: sha256_file(model / name)
             for name in sorted(set(index["weight_map"].values()))
         }
-        fp8 = "quantization_config" in config
         self._engine = LLM(
             model=str(model),
             trust_remote_code=trust_remote_code,
@@ -71,15 +92,15 @@ class PCCBackend:
             enable_prefix_caching=False,
             enable_extensible_kv_cache=False,
             gpu_memory_utilization=0.88,
-            enforce_eager=True,
+            enforce_eager=reference,
             enable_flashinfer_autotune=False,
-            moe_backend="triton",
-            gdn_prefill_backend="triton",
+            moe_backend="triton" if reference else "auto",
+            gdn_prefill_backend="triton" if reference else None,
             sparse_indexer_topk_backend="torch",
-            kv_cache_dtype="auto",
+            kv_cache_dtype="auto" if reference else "nvfp4",
             attention_config={"indexer_kv_dtype": "fp8" if fp8 else "auto"},
             engram_config={"disk_offload": not fp8, "cpu_offload": False},
-            additional_config={"qwen4_reference_arithmetic": True},
+            additional_config={"qwen4_reference_arithmetic": reference},
             worker_extension_cls=f"{PCCWorker.__module__}.{PCCWorker.__qualname__}",
         )
         self._lock = threading.RLock()
@@ -90,7 +111,7 @@ class PCCBackend:
         self._leases: dict[_Lease, int] = {}
         self._closed = False
         try:
-            self.native_pid, worker = self._rpc(PCCWorker.pcc_open)
+            self.native_pid, worker = self._rpc(PCCWorker.pcc_open, execution_profile)
             from tiktoken import Encoding
 
             encoding = getattr(self._engine.get_tokenizer(), "model", None)
@@ -119,6 +140,8 @@ class PCCBackend:
                 "speculative_depth": 0,
                 "eos_tokens": self._eos,
             }
+            if not reference:
+                exec_config["numerical_profile"] = execution_profile
             execution_id = _identity(
                 {
                     "model": model_id,

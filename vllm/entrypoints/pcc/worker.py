@@ -12,6 +12,7 @@ from uuid import uuid4
 import torch
 
 from vllm import SamplingParams, __version__
+from vllm.config.utils import hash_config
 from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 from vllm.v1.core.kv_cache_snapshot import ResidentKVSnapshot
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
@@ -48,7 +49,7 @@ class _Image:
 class PCCWorker:
     model_runner: Any  # Provided by the vLLM worker extension interface.
 
-    def pcc_open(self):
+    def pcc_open(self, execution_profile="reference"):
         runner = self.model_runner
         if hasattr(self, "_pcc_images") or runner.req_states.req_id_to_index:
             raise RuntimeError("PCC requires an idle, dedicated engine")
@@ -57,11 +58,25 @@ class PCCWorker:
             config.parallel_config.world_size != 1
             or runner.speculator is not None
             or config.scheduler_config.max_num_seqs != 1
-            or not config.additional_config.get("qwen4_reference_arithmetic")
         ):
-            raise ValueError(
-                "PCC requires the qualified single-sequence reference profile"
-            )
+            raise ValueError("PCC requires one sequence on one rank with MTP off")
+        reference = config.additional_config.get("qwen4_reference_arithmetic")
+        if execution_profile == "reference":
+            if not reference:
+                raise ValueError(
+                    "The PCC reference profile requires reference arithmetic"
+                )
+        elif not (
+            execution_profile == "experimental-blackwell-fp8"
+            and not reference
+            and not runner.model_config.enforce_eager
+            and runner.model_config.quantization == "fp8"
+            and config.cache_config.cache_dtype == "nvfp4"
+            and config.attention_config.indexer_kv_dtype == "fp8"
+            and config.kernel_config.sparse_indexer_topk_backend == "torch"
+            and is_deep_gemm_e8m0_used()
+        ):
+            raise ValueError("PCC worker configuration differs from its named profile")
         size, hash_size = resolve_kv_cache_block_sizes(runner.kv_cache_config, config)
         self._pcc_scheduler = Scheduler(
             config,
@@ -83,6 +98,11 @@ class PCCWorker:
         self._pcc_profile["libraries"] = {
             name: version(name) for name in ("transformers", "triton", "cuda-bindings")
         }
+        if not reference:
+            self._pcc_profile["libraries"]["flashinfer-python"] = version(
+                "flashinfer-python"
+            )
+            self._pcc_profile["compilation"] = hash_config(config.compilation_config)
         self._pcc_profile["fp8_e8m0"] = (
             is_deep_gemm_e8m0_used()
             if runner.model_config.quantization == "fp8"
