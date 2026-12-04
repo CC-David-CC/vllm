@@ -9,7 +9,7 @@ import struct
 import tempfile
 import threading
 import weakref
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,7 +17,7 @@ import vllm
 from vllm import LLM, envs
 from vllm.platforms import current_platform
 
-from .checkpoint import VOCAB_SIZE, canonical_json, sha256_file
+from .checkpoint import CHECKPOINT_VERSION, VOCAB_SIZE, canonical_json, sha256_file
 from .worker import PCCWorker
 
 
@@ -133,10 +133,13 @@ class PCCBackend:
                 if file.is_file() and file.suffix in (".py", ".so")
             }
             exec_config = {
+                "GPU": [0],
                 "capacity": capacity,
                 "prefill_chunk": capacity,
                 "resume_contract": DIRECT_RESUME_CONTRACT,
                 "prefill_operator": "layer-prefill",
+                "generated_operator": "direct-decode",
+                "native_request_protocol": "consumed-greedy-ack-v1",
                 "speculative_depth": 0,
                 "eos_tokens": self._eos,
             }
@@ -219,6 +222,25 @@ class PCCBackend:
     def contract_fields(self):  # unref: ignore[unused-method]
         return {"tokenizer_identity": self._tokenizer_id}
 
+    def capabilities(self):
+        from context_time_travel.capabilities import NativeCapabilities
+
+        return NativeCapabilities(
+            backend="vllm",
+            family="moe",
+            model_contract_id=self.profile["model_contract_id"],
+            execution_profile_id=self.profile["execution_profile_id"],
+            inputs=("text",),
+            state_format=f"vllm-pcc-safetensors-v{CHECKPOINT_VERSION}",
+            resume_contract=self.profile["execution"]["resume_contract"],
+            max_context=self._capacity,
+            sampling_protocol=None,
+            selected_token_protocol=None,
+            grammar_selection_protocol=None,
+            native_residency=True,
+            physical_prefix_sharing=True,
+        )
+
     def piece(self, token):
         return self._decode_token(token)
 
@@ -286,6 +308,32 @@ class PCCBackend:
     def next_turn_token(self, lease):
         self._require_lease(lease)
         return self._rpc(PCCWorker.pcc_turn_next)
+
+    @contextmanager
+    def generate_request(self, lease, max_steps):  # unref: ignore[unused-method]
+        """PCC's greedy iterator acknowledges each token after its forward."""
+        source = self.export(lease)
+        if type(max_steps) is not int or not 0 < max_steps <= self._capacity - len(
+            source.history
+        ):
+            raise ValueError("Invalid greedy request budget")
+        first = source.frontier.index(max(source.frontier))
+
+        def consumed():
+            tokens = []
+            token = first
+            while True:
+                tokens.append(token)
+                if len(tokens) == max_steps or self.is_eog(token):
+                    self.finish_turn(lease, tokens)
+                    yield token
+                    return
+                following = self.next_turn_token(lease)
+                yield token
+                token = following
+
+        with self.native_turn(lease, first, None), closing(consumed()) as request:
+            yield request
 
     def finish_turn(self, lease, tokens):
         from context_time_travel.execution_receipt import tokens_digest

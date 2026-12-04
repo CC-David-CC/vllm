@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Serve a single vLLM worker through PCC's authenticated text API."""
+
+import argparse
+import json
+import os
+import signal
+from contextlib import ExitStack, suppress
+from pathlib import Path
+
+from context_time_travel.coordinator import ContextCoordinator
+from context_time_travel.pools import PoolConfig
+from serve.cow_adapter import CowAdapter
+from serve.cow_http import make_server, model_text_adapter
+from serve.cow_workspace import CowWorkspace
+
+from vllm.entrypoints.common.startup import cli_env_setup
+from vllm.entrypoints.pcc.backend import PCCBackend
+from vllm.entrypoints.pcc.model import PCCBranchingModel
+
+
+def main():
+    cli_env_setup()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--store", type=Path, required=True)
+    parser.add_argument("--capacity", type=int, required=True)
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--trust-remote-code", action="store_true")
+    args = parser.parse_args()
+    key = os.environ.get("PCC_API_KEY")
+    if not key:
+        parser.error("Set PCC_API_KEY for authenticated text access")
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+
+    profile = {}
+
+    def factory(gpu):
+        if gpu != 0:
+            raise ValueError("The vLLM text worker requires logical device zero")
+        backend = PCCBackend(
+            args.model, args.capacity, trust_remote_code=args.trust_remote_code
+        )
+        try:
+            model = PCCBranchingModel(args.store, backend, backend.profile)
+            profile.update(backend.profile)
+            return model
+        except BaseException:
+            backend.close()
+            raise
+
+    with ExitStack() as stack:
+        coordinator = ContextCoordinator(args.store, PoolConfig(), factory)
+        stack.callback(coordinator.close)
+        coordinator.ready()
+        identity = {
+            k: profile[k] for k in ("model_contract_id", "execution_profile_id")
+        }
+        adapter = CowAdapter(coordinator)
+        text = model_text_adapter(
+            adapter, args.model, model_contract_id=identity["model_contract_id"]
+        )
+        workspace = CowWorkspace(
+            coordinator.store,
+            text.tokenizer,
+            root_mode_resolver=text.root_mode_for_projection,
+        )
+        server = make_server(
+            adapter,
+            port=args.port,
+            api_key=key,
+            text_adapter=text,
+            workspace=workspace,
+            connection_info={
+                **identity,
+                "eos_tokens": profile["execution"]["eos_tokens"],
+            },
+        )
+        server.daemon_threads = False
+        stack.callback(server.server_close)
+        print(
+            json.dumps(dict(event="ready", address=server.server_address, **identity)),
+            flush=True,
+        )
+        with suppress(KeyboardInterrupt):
+            server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

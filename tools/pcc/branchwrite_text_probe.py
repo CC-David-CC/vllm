@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Exercise authenticated BranchWrite text streaming across a vLLM restart."""
+
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from branchwrite.capabilities import CapabilityError
+from branchwrite.cow_client import (
+    CowClient,
+    CowClientError,
+    OperationJournal,
+    RequestRejected,
+)
+
+
+@contextmanager
+def service(directory, model, key, stage, port=0):
+    log = directory / (stage + ".log")
+    args = [
+        sys.executable,
+        str(Path(__file__).with_name("serve_text.py")),
+        "--model",
+        str(model),
+        "--store",
+        str(directory / "store"),
+        "--capacity",
+        "512",
+        "--port",
+        str(port),
+        "--trust-remote-code",
+    ]
+    with (
+        log.open("w") as writer,
+        subprocess.Popen(
+            args,
+            stdout=writer,
+            stderr=subprocess.STDOUT,
+            env={**os.environ, "PCC_API_KEY": key},
+        ) as server,
+    ):
+        try:
+            with log.open() as reader:
+                deadline = time.monotonic() + 600
+                while server.poll() is None and time.monotonic() < deadline:
+                    line = reader.readline()
+                    if line.startswith('{"event": "ready"'):
+                        yield json.loads(line), server.pid
+                        return
+                    if not line:
+                        time.sleep(0.1)
+                raise RuntimeError(f"PCC service failed to start. See {log}")
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+
+
+def frontier(store, snapshot):
+    envelope = json.loads((store / "checkpoints" / (snapshot + ".json")).read_text())
+    manifest = envelope["manifest"]
+    assert manifest["logits_count"] == 248320
+    with (store / "checkpoints" / (manifest["payload_sha256"] + ".state")).open(
+        "rb"
+    ) as checkpoint:
+        checkpoint.seek(manifest["state_bytes"])
+        row = checkpoint.read()
+    assert len(row) == 4 * manifest["logits_count"]
+    return hashlib.sha256(row).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--model", type=Path, required=True)
+    args = parser.parse_args()
+    directory = args.directory.resolve()
+    directory.mkdir(mode=0o700)
+    journal = OperationJournal(directory / "client")
+    key = secrets.token_urlsafe(32)
+    with service(directory, args.model, key, "capture") as (ready, capture_pid):
+        port = ready["address"][1]
+        url = f"http://127.0.0.1:{port}"
+        identities = (ready["model_contract_id"], ready["execution_profile_id"])
+        options = dict(api_key=key, journal=journal, endpoint_pin=identities[1])
+        client = CowClient.http(url, **options)
+        capabilities = client.require_capabilities(
+            *identities,
+            required=("text", "native_checkpoints", "physical_prefix_sharing"),
+        )
+        assert capabilities["workers"][0]["native"]["inputs"] == ["text"]
+        assert not capabilities["features"]["inline_grammars"]["enabled"]
+        try:
+            CowClient.http(url, journal=journal).transport.request("GET", "/cow/info")
+        except RequestRejected as error:
+            assert error.status_code == 401
+        else:
+            raise AssertionError("Anonymous discovery succeeded")
+        try:
+            client.require_capabilities("0" * 64, identities[1], required=("text",))
+        except CapabilityError:
+            pass
+        else:
+            raise AssertionError("Mismatched model identity was accepted")
+
+        ns = client.create_namespace("Text restart test", "namespace")["namespace_id"]
+        root = client.prepare(
+            "root", ns, "Count from one to one hundred in words.", "prepare"
+        ).receipt.branch
+        first = client.answer(root.name, root.revision, "first", 4)
+        source = first.receipt.branch
+        assert first.provisional_text and len(first.answer["tokens"]) == 4
+        fork = client.fork(source.name, source.tip, "fork", "save-fork")
+        warm = client.continue_(fork.name, fork.revision, "warm", 8)
+        expected_row = frontier(directory / "store", warm.receipt.snapshot)
+
+        cancellation = []
+
+        def cancel_on_text(_):
+            if not cancellation:
+                cancellation.append(client.cancel_generation("interrupt"))
+
+        observer = CowClient.http(url, stream_handler=cancel_on_text, **options)
+        try:
+            observer.continue_(source.name, source.revision, "interrupt", 200)
+        except CowClientError:
+            assert cancellation and not client.operation("interrupt").durable
+        else:
+            raise AssertionError("Cancelled stream published")
+        assert client.head(source.name) == source
+
+    with service(directory, args.model, key, "reopen", port) as (reopened, reopen_pid):
+        assert reopened == ready and reopen_pid != capture_pid
+        client = CowClient.http(url, **options)
+        assert client.head(source.name) == source
+        cold = client.continue_(source.name, source.revision, "cold", 8)
+        assert (
+            cold.answer["tokens"] == warm.answer["tokens"]
+            and len(cold.answer["tokens"]) == 8
+        )
+        assert cold.answer["counter_deltas"]["forward_tokens"] == 8
+        assert frontier(directory / "store", cold.receipt.snapshot) == expected_row
+        assert client.head(fork.name) == warm.receipt.branch
+        report = dict(
+            model_contract_id=identities[0],
+            execution_profile_id=identities[1],
+            server_pids=[capture_pid, reopen_pid],
+            source=source.tip,
+            cancelled=cancellation,
+            first_stream=list(first.provisional_text),
+            tokens=cold.answer["tokens"],
+            text=cold.answer["text"],
+            full_row_sha256=expected_row,
+            cold_counters=cold.answer["counter_deltas"],
+            prefix_forwards=0,
+        )
+        (directory / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()
