@@ -469,7 +469,7 @@ def qsa_prefill_logits_width(
 
 
 # sparse_indexer_topk_backend values QSA supports; "auto" prefers gvr_2.
-QSA_TOPK_BACKENDS = ("auto", "flashinfer_gvr2", "cooperative", "persistent")
+QSA_TOPK_BACKENDS = ("auto", "flashinfer_gvr2", "cooperative", "persistent", "torch")
 
 
 def use_gvr2_topk(topk_backend: str, block_topk: int, width: int) -> bool:
@@ -579,8 +579,24 @@ def _topk(
     topk_backend: str,
     prefill: bool,
 ) -> None:
-    # gvr_2 where it can run, else the cooperative/persistent chain.
     block_topk = token_topk // compress_ratio
+    if topk_backend == "torch":
+        # Stable ranking breaks score ties by position. Visiting selected blocks
+        # in position order also makes the attention reduction reproducible.
+        columns = torch.arange(logits.shape[1], device=logits.device)
+        lengths = visible_blocks[:, None]
+        scores = logits.masked_fill(columns >= lengths, -torch.inf)
+        width = min(block_topk, logits.shape[1])
+        selected = scores.argsort(dim=-1, descending=True, stable=True)[:, :width]
+        natural_order = columns[:width].expand_as(selected)
+        selected = torch.where(lengths <= block_topk, natural_order, selected)
+        selected = selected.sort(dim=-1).values
+        selected.masked_fill_(selected >= lengths, -1)
+        block_indices[:, :width].copy_(selected)
+        block_indices[:, width:].fill_(-1)
+        return
+
+    # gvr_2 where it can run, else the cooperative/persistent chain.
     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
         _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
         return

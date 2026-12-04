@@ -426,7 +426,8 @@ class KernelConfig:
       {512, 1024, 2048}. Also routes prefill chunks of >= 1024 row-relative
       rows to gvr_2. Its latency depends on the logit distribution (rows with
       strong position skew or many ties at the k-th value are slower)
-    - "torch": Use a plain torch.topk implementation (debug reference)
+    - "torch": Use a PyTorch reference implementation. Qwen4Exp on CUDA
+      uses stable score ranking and visits selected blocks in position order
     - "aiter": Use AITER's top_k_per_row_decode kernel (ROCm gfx950 only,
       requires VLLM_ROCM_USE_AITER)
 

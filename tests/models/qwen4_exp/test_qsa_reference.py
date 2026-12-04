@@ -1710,6 +1710,25 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
             torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+def test_qsa_torch_topk_orders_blocks_and_resolves_boundary_ties() -> None:
+    logits = torch.tensor(
+        [[5.0, 5.0, 1.0, 8.0, 8.0], [1.0, 2.0, 3.0, 9.0, 9.0], [9.0] * 5]
+    )
+    lengths = torch.tensor([5, 2, 0], dtype=torch.int32)
+    selected = torch.empty((3, 3), dtype=torch.int32)
+    qsa_indexer_ops._topk(
+        logits,
+        lengths,
+        token_topk=12,
+        compress_ratio=4,
+        block_indices=selected,
+        topk_workspace=torch.empty(0, dtype=torch.uint8),
+        topk_backend="torch",
+        prefill=False,
+    )
+    assert selected.tolist() == [[0, 3, 4], [0, 1, -1], [-1, -1, -1]]
+
+
 @requires_qsa_kernels
 @pytest.mark.parametrize(
     ("decode_query_len", "num_requests"),
