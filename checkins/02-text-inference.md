@@ -1,9 +1,9 @@
 # 02 Text inference
 
 Status pending. The optimized BF16 and FP8 profiles exceed the independent
-full-logit limits. Experimental worker profiles matched independent Torch
-byte for byte on both BF16 fixtures and the 67-token FP8 fixture. The
-2,055-token FP8 fixture still exceeds the limits.
+full-logit limits. Experimental arithmetic matched independent Torch byte
+for byte on both fixtures for both checkpoints. The deployable arithmetic
+path is still under qualification.
 
 The vLLM worker records all 248,320 raw logits before sampler masking. Tests
 must use the same official checkpoint, consumed token IDs, precision, cache
@@ -279,3 +279,30 @@ short trace, `fp8-activation-quant-detail.log` records the encoding
 comparison, and `bash run-rebased-arithmetic.sh` produces
 `explicit-{67,2055}/reference/comparison.json`. The focused test log is
 `../vllm-rebase-c605d5447.zYJI4y/focus.log`.
+
+### Compressed-key precision in the independent evaluator
+
+The installed Transformers indexer averages each group in FP32, converts
+the mean back to the raw keys' BF16 dtype, then applies key normalization
+and RoPE. The independent evaluator promoted the pooled keys to FP32 a
+second time before normalization. On the 2,055-token FP8 fixture, the
+first changed layer was sparse attention at layer 3. At position 2,052 the
+evaluator selected a different four-token block, changing eight mask bits.
+Removing the extra promotion matched the upstream indexer at all eight
+tested boundary positions, with E4M3 storage modeled after RoPE.
+
+Using the original saved captures and the frozen limits, independent Torch
+then reproduced all 248,320 FP8 logits at both lengths. The 2,055-token row
+has SHA-256 `afa827947fa4a98075d366a4e2b7d62233fa4c439422e66b9489cc0da6c05c05`.
+This corrects the independent comparison reported immediately above. The
+optimized FP8 profile on the rebuilt fork still failed, with maximum/RMS
+errors of 2.930664/0.452250 at 67 and 2.359375/0.519852 at 2,055.
+Its disk restarts passed at both lengths.
+
+On `llm-60`, `vllm-bf16-native-precision.xljt0Q/indexer-audit.json` records
+the official indexer comparison. In `vllm-reference-arithmetic.1xXvEg`,
+`validate-native-fp8.sh` reevaluates the saved experimental captures and
+records separate optimized results in `native-optimized-fp8-{67,2055}`.
+Run `python -m pytest -q tools/pcc/test_torch_reference.py` for the small
+regression fixture. It fails with the previous evaluator and passes with the
+corrected key dtype.

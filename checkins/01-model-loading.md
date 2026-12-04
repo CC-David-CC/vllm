@@ -100,3 +100,24 @@ Full library digests, parameter bytes by dtype, prompt IDs and outputs are
 in `bf16-load.log` and `fp8-load.log` in the trial directory. The build
 and trial exit statuses were both zero. [Text inference](02-text-inference.md)
 tracks agreement with independent Torch.
+
+## Rebuilt upstream Qwen4 loader
+
+On `llm-60`, the branch at `e1ce19a14` (upstream `d865a269a`) loaded
+both official checkpoints with freshly built native CUDA extensions. The
+worker audited its mapped library paths and SHA-256 digests. Both models
+generated token IDs `[11751, 13, 561, 6511]` for “The capital of France is”.
+BF16 used 65.42 GiB for model loading and 71,833,322,496 CUDA bytes after
+initialization. FP8 used 54.73 GiB and 60,536,307,712 bytes respectively.
+The tokenizer, SSD and cache placements were the same as in the table above.
+
+The FP8 automatic MoE backend loaded with its default scale format.
+Forcing `VLLM_USE_DEEP_GEMM_E8M0=0` on this automatic backend failed during
+DeepGEMM warmup on SM120. The explicit Triton MoE profile loaded with FP32
+scales and ran the independent-logit comparisons in check-in 02.
+
+Under `/mnt/fast_cache/work/pcc-qwen4-integration`, BF16 source and runtime
+provenance are in `vllm-rebase-native-c605d5447.lueiYz/native-results/bf16-load.log`.
+The FP8 evidence is in `vllm-reference-arithmetic.1xXvEg/native-auto-fp8.log`.
+`qualify-latest-native.sh` and `validate-native-fp8.sh` in the respective
+directories record the commands and environment.

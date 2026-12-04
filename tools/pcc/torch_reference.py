@@ -42,7 +42,7 @@ def indexer_mask(indexer, hidden, position_embeddings, attention_mask, cache, *,
     raw = projected[:, : complete * group, heads]
     pooled = raw.float().reshape(batch, complete, group, width).mean(2).bfloat16()
     key = hf.apply_rotary_pos_emb(
-        indexer.k_layernorm(pooled.float()).unsqueeze(2),
+        indexer.k_layernorm(pooled).unsqueeze(2),
         cos=cos[:, : complete * group : group],
         sin=sin[:, : complete * group : group],
         unsqueeze_dim=2,
