@@ -256,3 +256,37 @@ It recovered the same receipt twice, using zero model forwards. All three
 processes agreed on the payload hash. Each `crash-recovery.json` in the
 page-audit directory records the three workers, interrupted writers,
 final revision, receipt and forward count.
+
+### Streaming a turn to a checkpoint boundary
+
+`PCCBranchingModel.generate_turn(snapshot, max_tokens, on_token=...,
+interrupted=...)` gives the callback a token ID at delivery. Its return
+value contains the final snapshot ID, committed token IDs, interruption
+status and the full next-token logits. Call `save_branch` to make that
+snapshot durable. The first implementation covers greedy text and forced
+single-token support on a single MTP-off worker.
+
+The native scheduler and sampler keep one writable request throughout the
+turn. On an interrupt the worker consumes the last delivered token once,
+exports one full row, and publishes one branch snapshot. During a fork
+the native runner applies its page copies after its zeroing pass. The
+first accepted token enters the request as generated output. A trial that
+copied the pages before the runner's zeroing and put the token in the
+prompt failed the full-row comparison despite emitting the expected IDs.
+
+The GPU qualification in `vllm-native-boundary.HWgyXh` interrupted both
+precisions after three tokens and read the saved state in fresh drivers
+and GPU workers. Each exported one row on interrupt, used zero restore
+forwards, and matched the public oracle after five further tokens with
+one final row export. Unrestricted greedy generation matched serial
+PCC on all four tokens, the controller and the final full row. In six
+warmed 12-token pairs from a 2,058-token boundary, throughput including
+the boundary export went from 9.87 to 11.33 tokens/s for FP8 and from
+13.61 to 16.61 tokens/s for BF16. Both used the eager reference math.
+
+The signed implementation at `6d4049d5f` repeated both fresh-process
+tests in `vllm-turn-release.jevYy7`. Its 2,058-position checkpoints
+reopened in 0.385 s (FP8) and 0.393 s (BF16) with zero prefix forwards.
+The next five tokens required five forwards and one full-row export.
+The six-pair median rates including the boundary were 9.75 to 11.22
+tokens/s (FP8) and 13.54 to 16.63 tokens/s (BF16).
