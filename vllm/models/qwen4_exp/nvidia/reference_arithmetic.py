@@ -317,12 +317,35 @@ class ReferencePLE(Qwen4ExpPLELayer):
         return hidden_states + (gated + F.silu(filtered)[0].T)
 
 
+def _rotary_factors(embedding, positions, dtype):
+    cos, sin = embedding.cos_sin_cache[positions.long()].to(dtype).chunk(2, dim=-1)
+    if positions.ndim == 2:
+        cos = apply_interleaved_rope(cos, embedding.mrope_section)
+        sin = apply_interleaved_rope(sin, embedding.mrope_section)
+    return cos.repeat(1, 2)[:, None, :], sin.repeat(1, 2)[:, None, :]
+
+
+def _rotate(tensor, cos, sin):
+    width = cos.size(-1)
+    rotary, passthrough = tensor.split((width, tensor.size(-1) - width), -1)
+    left, right = rotary.chunk(2, -1)
+    return torch.cat(
+        (rotary * cos + torch.cat((-right, left), -1) * sin, passthrough), -1
+    )
+
+
+def _indexer_rope(embedding, positions, tensor):
+    return _rotate(tensor, *_rotary_factors(embedding, positions, tensor.dtype))
+
+
 class ReferenceQSA(Qwen4ExpQSAAttention):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.use_fused_qsa_prepare = False
         mm = kwargs["vllm_config"].model_config.multimodal_config
         self.multimodal_positions = mm is not None and not mm.language_model_only
+        if self.multimodal_positions:
+            self.indexer.apply_rope = _indexer_rope
 
     def forward(self, positions, hidden_states):
         metadata = get_forward_context().attn_metadata
@@ -351,25 +374,13 @@ class ReferenceQSA(Qwen4ExpQSAAttention):
         )
         value = F.linear(hidden_states, wv).reshape_as(key)
         rope_pos = positions if self.multimodal_positions else pos
-        cos, sin = (
-            self.rotary_emb.cos_sin_cache[rope_pos.long()]
-            .to(query.dtype)
-            .chunk(2, dim=-1)
-        )
-        if rope_pos.ndim == 2:
-            cos = apply_interleaved_rope(cos, self.rotary_emb.mrope_section)
-            sin = apply_interleaved_rope(sin, self.rotary_emb.mrope_section)
-        cos, sin = cos.repeat(1, 2)[:, None, :], sin.repeat(1, 2)[:, None, :]
+        cos, sin = _rotary_factors(self.rotary_emb, rope_pos, query.dtype)
 
         def prepare(tensor, norm):
             x = tensor.float()
             x = x * (x.square().mean(-1, keepdim=True) + norm.variance_epsilon).rsqrt()
             x = (x * (1 + norm.weight.float())).to(tensor.dtype)
-            rotary, passthrough = x.split((cos.size(-1), x.size(-1) - cos.size(-1)), -1)
-            left, right = rotary.chunk(2, -1)
-            return torch.cat(
-                (rotary * cos + torch.cat((-right, left), -1) * sin, passthrough), -1
-            )
+            return _rotate(x, cos, sin)
 
         query, key = prepare(query, self.q_norm), prepare(key, self.k_norm)
         selected, _ = self.indexer(

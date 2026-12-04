@@ -134,6 +134,7 @@ class QSAIndexer(nn.Module):
         if use_gvr2_topk(self.topk_backend, self.token_topk // self.compress_ratio, 64):
             init_gvr2(vllm_config.scheduler_config.max_num_batched_tokens)
         self.rotary_emb = rotary_emb
+        self.apply_rope = apply_qsa_rope
         self.use_fused_pre_indexer = _supports_fused_pre_indexer(
             rotary_emb,
             self.index_head_dim,
@@ -340,7 +341,7 @@ class QSAIndexer(nn.Module):
             # Unfused reference path
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
             q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
-            q = apply_qsa_rope(self.rotary_emb, positions, q)
+            q = self.apply_rope(self.rotary_emb, positions, q)
             q = q.to(self.indexer_dtype)
 
             raw_key_cache = raw_key_state_cache.key_cache
@@ -372,7 +373,7 @@ class QSAIndexer(nn.Module):
                 first_positions = first_positions.transpose(0, 1)
             else:
                 first_positions = first_positions[:, 0]
-            compressed_keys = apply_qsa_rope(
+            compressed_keys = self.apply_rope(
                 self.rotary_emb,
                 first_positions,
                 compressed_keys,
