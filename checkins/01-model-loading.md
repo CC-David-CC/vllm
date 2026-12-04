@@ -7,7 +7,10 @@ Both official checkpoints loaded on `llm-60` using the installed vLLM
 source at base `c1c04896c1aa7db80c5c6d6872fdcedfa1b3a7f2` with the installed
 build's compiled CUDA libraries. The fork run supplied an external config
 with the `qwen4_exp` model-type aliases and retained the official weights
-and tokenizer files. A native build of the fork remains pending.
+and tokenizer files. Commit `119e5273f` recognizes the published names
+directly. Both official directories subsequently loaded through the public
+`LLM.generate` API with that commit and the same installed CUDA libraries.
+A native build of the fork remains pending.
 
 | Source | Hugging Face revision | Indexed shards | Total bytes | GPU model allocation |
 | --- | --- | ---: | ---: | ---: |
@@ -36,3 +39,25 @@ The runtime used Torch 2.14.0 and FlashInfer 0.7.6.
 The [recovery run](04-persistent-recovery.md) records the model-loading
 commands and the evidence directories. The repository's Python source and
 compiled CUDA dependency revisions must be pinned together for the check-in.
+
+## Direct loading and text generation
+
+The original parser rejected the official `qwen4_moe` type. The updated
+parser resolves the published architecture, text config and vision config
+to the Qwen4 implementation already in the fork. On `llm-60` the recorded
+commands below read each official directory directly. They used the tokenizer
+from that same directory and greedy decoding with a four-token budget.
+
+```bash
+cd /mnt/fast_cache/work/pcc-qwen4-integration/vllm-official-loader.SC2HCO
+bash load-official.sh direct.py generate /mnt/fast_cache/models/Qwen4-35B-A3B
+bash load-official.sh direct.py generate /mnt/fast_cache/models/Qwen4-35B-A3B-FP8
+```
+
+Both tokenizers encoded `The capital of France is` as
+`[760, 6511, 314, 9338, 369]`. Both engines produced
+`[11751, 13, 561, 6511]`, decoded as `" Paris. The capital"`. BF16 used
+disk-backed PLE and allocated 65.42 GiB loading the model. FP8 used GPU PLE,
+BF16 attention KV and an FP8 indexer and allocated 54.73 GiB. The source
+directory contains `before.log`, `bf16.log`, `fp8.log` and the parser
+regression result in `pytest.log`.

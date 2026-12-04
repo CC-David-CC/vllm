@@ -57,6 +57,26 @@ and causal convolution. Further layer comparison is required.
 
 The measured runs use the installed vLLM `0.1.dev26393+gf247de72b` build on
 `llm-60` and the fork's Python source linked against that build's CUDA
-extensions. The independent short and FP8 comparisons and the full fork
-build qualification remain pending. The BF16 comparison is in
+extensions. The independent FP8 comparisons and the full fork build
+qualification remain pending. The BF16 comparison is in
 `independent-bf16-2055.json` in the same evidence directory.
+
+## Short BF16 comparison
+
+The 67-token comparison used the same BF16 profile and fixture generator.
+All 248,320 logits were finite and both engines chose token 123. Three of
+the top five tokens overlapped. Maximum error was 3.17578125 and RMS error
+was 0.574795. Reproduce with `bash run-bf16-short.sh "$PWD" 67` in the fork
+evidence directory. The output is `fork-bf16-67/independent-bf16.json`.
+
+On `llm-60`, `vllm-torch-layer.jfcdOz/run.sh` captured inputs and outputs for
+all 40 attention blocks, 40 MoE blocks and the PLE block on that fixture.
+The input to the first GDN already differed, with a maximum of 0.0625 and
+RMS of 0.001635. A separate Torch experiment accumulated the hyperconnection
+gate and residual operations in FP32 at the same boundaries as vLLM. This
+matched every input element at the first GDN. With identical inputs its
+output still differed by 0.027344 maximum and 0.001945 RMS. The complete
+experimental logit comparison still failed at 2.96875 maximum and 0.530814
+RMS. The baseline and diagnostic results are in `trace.json`, `result.json`
+and their counterparts in `hc-match/`. The independent acceptance limits
+apply to the complete logits.
