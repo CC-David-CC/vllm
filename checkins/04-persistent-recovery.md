@@ -295,6 +295,21 @@ tokens/s (FP8) and 13.54 to 16.63 tokens/s (BF16).
 
 ### Experimental Blackwell FP8 turns
 
+The performance target is at least 100 generated tokens/s for one warmed
+FP8 text stream with MTP off, while retaining the frozen independent-logit
+limits and exact disk restart. Report decode and whole-turn rates
+separately. The native PCC baseline at `8978b45` measured 106.88 tokens/s
+in five matched 512-token greedy trials with GPU n-grams, FP16 attention
+KV and an FP32 indexer. Its cache formats differ from the vLLM profiles.
+
+In PCC's separate HTTP serving test with identical prompt IDs and MTP
+off, native PCC delivered 105.98 tokens/s and ordinary vLLM at
+`f247de72b` delivered 182.16. The median aggregate with four clients was
+95.93 and 466.24 tokens/s, respectively. vLLM used NVFP4 KV and an FP8
+indexer. Single-client medians covered complete 512-token runs (five PCC,
+four vLLM). The 26.71 tokens/s below measures this fork's accuracy-qualified
+PCC integration on a different five-prompt workload.
+
 On the RTX PRO 6000, `execution_profile="experimental-blackwell-fp8"`
 selects the official FP8 weights, GPU PLE, an E4M3 indexer, stable Torch
 block selection, NVFP4 attention KV and vLLM's compiled decode. MTP is
