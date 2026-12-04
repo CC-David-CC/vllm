@@ -184,6 +184,7 @@ class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
     nvfp4_primts: QSAPrimTSMetadata | None = None
     seq_lens: torch.Tensor | None = None
+    max_seq_len: int = 0
 
 
 class Qwen4ExpQSANvidiaMetadataBuilder(
@@ -288,6 +289,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         metadata = Qwen4ExpQSANvidiaMetadata(
             num_actual_tokens=cm.num_actual_tokens,
             max_query_len=cm.max_query_len,
+            max_seq_len=cm.max_seq_len,
             block_table=cm.block_table_tensor,
             slot_mapping=cm.slot_mapping,
             num_decodes=num_decodes,

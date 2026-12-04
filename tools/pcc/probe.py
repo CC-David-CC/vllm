@@ -177,6 +177,7 @@ def run(args):
         gpu_memory_utilization=0.88,
         enforce_eager=True,
         enable_flashinfer_autotune=False,
+        additional_config={"qwen4_reference_arithmetic": args.reference_arithmetic},
         moe_backend=args.moe_backend,
         gdn_prefill_backend=args.gdn_prefill_backend,
         sparse_indexer_topk_backend=args.indexer_topk,
@@ -206,6 +207,7 @@ def main():
         command.add_argument("directory", type=Path)
         command.add_argument("--model", type=Path, required=True)
         command.add_argument("--hf-config", type=Path)
+        command.add_argument("--reference-arithmetic", action="store_true")
         command.add_argument("--engram", choices=("gpu", "cpu", "disk"), required=True)
         command.add_argument("--cache-dtype", choices=("auto", "nvfp4"), default="auto")
         command.add_argument("--indexer-dtype", choices=("auto", "fp8"), default="auto")

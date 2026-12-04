@@ -79,6 +79,11 @@ def profile(runner):
         "gdn_prefill_backend": vllm_config.additional_config.get(
             "gdn_prefill_backend", "auto"
         ),
+        **(
+            {"qwen4_reference_arithmetic": "exact-shape-v1"}
+            if vllm_config.additional_config.get("qwen4_reference_arithmetic")
+            else {}
+        ),
         "engram_cpu_offload": engram.cpu_offload,
         "engram_disk_offload": engram.disk_offload,
         "groups": [

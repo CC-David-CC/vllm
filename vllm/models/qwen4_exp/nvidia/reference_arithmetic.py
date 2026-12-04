@@ -1,0 +1,459 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Qwen4 eager arithmetic for full-logit and recurrent-state comparisons."""
+
+from functools import partial
+
+import torch
+import torch.nn.functional as F
+
+from vllm.config import VllmConfig
+from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    QwenGatedDeltaNetAttention,
+)
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
+
+from .hyperconnection import BlockOutput, GatedResidual, GatedSharedMoEOutput
+from .model import Qwen4ExpDecoderLayer, Qwen4ExpSparseMoeBlock
+from .ple_layer import Qwen4ExpPLELayer
+from .qsa import Qwen4ExpQSAAttention, Qwen4ExpQSANvidiaMetadata
+from .reference_experts import ExpertLinear, routed_experts
+
+
+class ReferenceResidual(GatedResidual):
+    def mix(self, hidden_states):
+        normalized = self.hc_norm(hidden_states)
+        if self.use_combine:
+            down, inject, _ = self.input_mix_weight_down_block_inject.weight.split(
+                (self.hc_lowrank, self.hc_count, self.pad_size)
+            )
+            injection = 2 * (F.linear(normalized, inject) / self.hc_count).sigmoid()
+        else:
+            down = self.input_mix_weight_down.weight
+            injection = None
+        lowrank = F.silu(F.linear(normalized, down) / self.hc_count)
+        gate = self.input_mix_weight_up(lowrank).sigmoid()
+        branches = (gate * normalized).unflatten(-1, (self.hc_count, self.hidden_size))
+        return hidden_states, branches.mean(-2), injection
+
+    def combine(self, hidden_states, block_output: BlockOutput, injection):
+        if isinstance(block_output, GatedSharedMoEOutput):
+            block_output = block_output.routed + (
+                block_output.shared_gate.sigmoid() * block_output.shared
+            )
+        branches = hidden_states.unflatten(-1, (self.hc_count, self.hidden_size))
+        update = block_output.unsqueeze(-2)
+        if injection is not None:
+            update = update * injection.unsqueeze(-1)
+        return (branches + update).flatten(-2)
+
+    def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
+        return self.mix(self.combine(hidden_states, prev_block_output, prev_injection))
+
+
+class ReferenceMoE(Qwen4ExpSparseMoeBlock):
+    def forward(self, hidden_states, already_sequence_parallel=False):
+        experts = self.experts.routed_experts
+        scores = F.linear(hidden_states, self.gate.weight)
+        weights, ids = (
+            scores.float()
+            .softmax(-1)
+            .topk(self.experts.moe_config.experts_per_token, dim=-1)
+        )
+        if self.config_norm_topk:
+            weights = weights / weights.sum(-1, keepdim=True)
+        weights = weights.to(scores.dtype)
+
+        output = routed_experts(hidden_states, ids, weights, experts, self.projections)
+        shared = self.shared_expert
+        assert shared is not None
+        gate_weight, up_weight = shared.gate_up_proj.weight.chunk(2)
+        shared_input = F.silu(F.linear(hidden_states, gate_weight)) * F.linear(
+            hidden_states, up_weight
+        )
+        shared_output = F.linear(shared_input, shared.down_proj.weight)
+        return (
+            output + self.shared_expert_gate(hidden_states)[0].sigmoid() * shared_output
+        )
+
+    def __init__(self, vllm_config: VllmConfig, prefix: str = "", reduce_results=True):
+        super().__init__(vllm_config, prefix=prefix, reduce_results=reduce_results)
+        self.config_norm_topk = vllm_config.model_config.hf_text_config.norm_topk_prob
+
+
+def _state(pool, slot, has_initial):
+    state = pool.index_select(0, slot)
+    if has_initial is not None:
+        state = torch.where(has_initial.reshape(1, 1, 1), state, 0)
+    return state
+
+
+def _chunk_gdn(query, key, value, decay, beta, state):
+    # The triangular system includes the contributions of prior keys in each chunk.
+    count, heads, _ = value.shape
+    chunk_size = 64
+    pad = (-count) % chunk_size
+
+    def normalize(tensor):
+        tensor = tensor.repeat_interleave(heads // tensor.shape[1], dim=1)
+        tensor = tensor.transpose(0, 1).contiguous()
+        return tensor * (tensor.square().sum(-1, keepdim=True) + 1e-6).rsqrt()
+
+    def chunks(tensor):
+        padded = F.pad(tensor, (0, 0, 0, pad))
+        return padded.reshape(heads, -1, chunk_size, tensor.shape[-1])
+
+    query = normalize(query) * query.shape[-1] ** -0.5
+    key = normalize(key)
+    value = value.transpose(0, 1).contiguous()
+    beta = beta.T.contiguous().unsqueeze(-1)
+    weighted_key, weighted_value = chunks(key * beta), chunks(value * beta)
+    query, key = chunks(query), chunks(key)
+    log_decay = (
+        F.pad(decay.T.contiguous(), (0, pad)).reshape(heads, -1, chunk_size).cumsum(-1)
+    )
+    causal = torch.ones(
+        chunk_size, chunk_size, device=key.device, dtype=torch.bool
+    ).triu(1)
+    factors = (
+        (log_decay.unsqueeze(-1) - log_decay.unsqueeze(-2))
+        .masked_fill(causal, -torch.inf)
+        .exp()
+    )
+    lower = (weighted_key @ key.transpose(-1, -2)) * factors
+    intra = (query @ key.transpose(-1, -2)) * factors
+    solved = torch.linalg.solve_triangular(
+        lower, weighted_value, upper=False, unitriangular=True
+    )
+    carry_key = torch.linalg.solve_triangular(
+        lower,
+        weighted_key * log_decay.exp().unsqueeze(-1),
+        upper=False,
+        unitriangular=True,
+    )
+    previous = state.transpose(-1, -2).contiguous()
+    outputs = []
+    for i in range(log_decay.shape[1]):
+        end = log_decay[:, i, -1]
+        updates = solved[:, i] - carry_key[:, i] @ previous
+        decayed_query = query[:, i] * log_decay[:, i].exp().unsqueeze(-1)
+        outputs.append(decayed_query @ previous + intra[:, i] @ updates)
+        carry = key[:, i] * (end[:, None] - log_decay[:, i]).exp().unsqueeze(-1)
+        previous = (
+            previous * end.exp()[:, None, None] + carry.transpose(-1, -2) @ updates
+        )
+    return torch.cat(outputs, dim=1)[:, :count].transpose(0, 1), previous.transpose(
+        -1, -2
+    )
+
+
+class ReferenceGDN(QwenGatedDeltaNetAttention):
+    def forward(self, hidden_states):
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict):
+            return super().forward(hidden_states)
+        meta = metadata[self.prefix]
+        assert isinstance(meta, GDNAttentionMetadata)
+        assert meta.non_spec_state_indices_tensor is not None
+        slot = meta.non_spec_state_indices_tensor.reshape(-1)[:1].long()
+        conv_pool, recurrent_pool = self.kv_cache
+        if not is_conv_state_dim_first():
+            conv_pool = conv_pool.transpose(-1, -2)
+        history = _state(conv_pool, slot, meta.has_initial_state)
+        state = recurrent_pool.index_select(0, slot)[0].float()
+        if meta.has_initial_state is not None:
+            state = torch.where(meta.has_initial_state[:1], state, 0)
+        mixed_weight, z_weight = self.in_proj_qkvz.weight.split(
+            (2 * self.key_dim + self.value_dim, self.value_dim)
+        )
+        beta_weight, decay_weight = self.in_proj_ba.weight.chunk(2)
+        mixed = F.linear(hidden_states, mixed_weight)
+        z = F.linear(hidden_states, z_weight)
+        beta = F.linear(hidden_states, beta_weight).sigmoid().float()
+        decay = -self.A_log.float().exp() * F.softplus(
+            F.linear(hidden_states, decay_weight).float() + self.dt_bias
+        )
+        count = mixed.shape[0]
+        buffered = torch.cat((history, mixed.T.unsqueeze(0)), dim=-1)
+        conv = F.conv1d(
+            buffered, self.conv1d.weight, self.conv1d.bias, groups=mixed.shape[1]
+        )
+        conv_pool.index_copy_(0, slot, buffered[:, :, -history.shape[-1] :])
+        query, key, value = (
+            F.silu(conv[:, :, -count:])
+            .transpose(1, 2)[0]
+            .split((self.key_dim, self.key_dim, self.value_dim), dim=-1)
+        )
+        query = query.reshape(count, self.num_k_heads, self.head_k_dim).float()
+        key = key.reshape_as(query).float()
+        value = value.reshape(count, self.num_v_heads, self.head_v_dim).float()
+        if meta.num_prefills:
+            output, state = _chunk_gdn(query, key, value, decay, beta, state)
+        else:
+
+            def normalized(tensor):
+                tensor = (
+                    tensor[0]
+                    * (tensor[0].square().sum(-1, keepdim=True) + 1e-6).rsqrt()
+                )
+                return tensor.repeat_interleave(
+                    self.num_v_heads // self.num_k_heads, dim=0
+                )
+
+            key = normalized(key)
+            query = normalized(query) * self.head_k_dim**-0.5
+            state = state * decay[0].exp()[:, None, None]
+            prediction = torch.bmm(state, key.unsqueeze(-1)).squeeze(-1)
+            update = (value[0] - prediction) * beta[0, :, None]
+            state = state + update.unsqueeze(-1) * key[:, None, :]
+            output = torch.bmm(state, query.unsqueeze(-1)).squeeze(-1).unsqueeze(0)
+        recurrent_pool.index_copy_(0, slot, state.unsqueeze(0).to(recurrent_pool.dtype))
+        output = output.to(hidden_states.dtype).float()
+        output = (
+            output * (output.square().mean(-1, keepdim=True) + self.norm.eps).rsqrt()
+        )
+        gated = (output.to(hidden_states.dtype) * self.norm.weight) * z.reshape_as(
+            output
+        ).float().sigmoid()
+        return F.linear(
+            gated.to(hidden_states.dtype).flatten(1).contiguous(), self.out_proj.weight
+        )
+
+
+class ReferencePLE(Qwen4ExpPLELayer):
+    def forward(self, hidden_states, input_ids, query_start_loc, ngram_context):
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict):
+            return super().forward(
+                hidden_states, input_ids, query_start_loc, ngram_context
+            )
+        meta = metadata[self.prefix]
+        assert isinstance(meta, PleShortConvAttentionMetadata)
+        embeddings = self.ple_embedding(
+            hidden_states, input_ids.reshape(-1), query_start_loc, ngram_context
+        )
+        embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
+        key_weight, value_weight = self.kv_proj.weight.split(self.kv_proj.output_sizes)
+        value = F.linear(embeddings, value_weight)
+        width = value.shape[-1]
+        key = self.norm_key(F.linear(embeddings, key_weight)).unflatten(-1, (-1, width))
+        query = self.norm_query(hidden_states).unflatten(-1, (-1, width))
+        gate = (key * query).sum(-1, keepdim=True) / width**0.5
+        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        gated = (gate.sigmoid() * value[:, None, :]).flatten(-2)
+        x = self.norm_conv(gated).T.unsqueeze(0)
+        pool = self.kv_cache[0]
+        if not is_conv_state_dim_first():
+            pool = pool.transpose(-1, -2)
+        assert meta.state_indices_tensor is not None
+        slot = meta.state_indices_tensor.reshape(-1)[:1].long()
+        history = _state(
+            pool,
+            slot,
+            meta.has_initial_states_p
+            if meta.num_prefills
+            else meta.has_initial_states_d,
+        )
+        buffered = torch.cat((history, x), -1)
+        pool.index_copy_(0, slot, buffered[:, :, -self.conv_state_len :])
+        filtered = F.conv1d(
+            buffered,
+            self.conv1d.weight,
+            dilation=self.short_conv_dilation,
+            groups=x.shape[1],
+        )
+        return hidden_states + (gated + F.silu(filtered)[0].T)
+
+
+class ReferenceQSA(Qwen4ExpQSAAttention):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.use_fused_qsa_prepare = False
+
+    def forward(self, positions, hidden_states):
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict):
+            return super().forward(positions, hidden_states)
+        main = metadata[self.layer_name]
+        assert isinstance(main, Qwen4ExpQSANvidiaMetadata)
+        size = hidden_states.size(0)
+        pos = positions if positions.ndim == 1 else positions[0]
+        parts = [2 * self.q_size, self.kv_size, self.kv_size]
+        if self.fuse_indexer_projection:
+            parts.append(self.index_qk_size)
+        wq, wk, wv, *index_weight = self.qkv_proj.weight.split(parts)
+        wi = index_weight[0] if index_weight else self.indexer.index_qk_proj.weight
+        projected = F.linear(hidden_states, wi)
+        query, gate = (
+            F.linear(hidden_states, wq)
+            .reshape(size, self.num_heads, 2 * self.head_dim)
+            .chunk(2, dim=-1)
+        )
+        key = F.linear(hidden_states, wk).reshape(
+            size, self.num_kv_heads, self.head_dim
+        )
+        value = F.linear(hidden_states, wv).reshape_as(key)
+        cos, sin = (
+            self.rotary_emb.cos_sin_cache[pos.long()].to(query.dtype).chunk(2, dim=-1)
+        )
+        cos, sin = cos.repeat(1, 2)[:, None, :], sin.repeat(1, 2)[:, None, :]
+
+        def prepare(tensor, norm):
+            x = tensor.float()
+            x = x * (x.square().mean(-1, keepdim=True) + norm.variance_epsilon).rsqrt()
+            x = (x * (1 + norm.weight.float())).to(tensor.dtype)
+            rotary, passthrough = x.split((cos.size(-1), x.size(-1) - cos.size(-1)), -1)
+            left, right = rotary.chunk(2, -1)
+            return torch.cat(
+                (rotary * cos + torch.cat((-right, left), -1) * sin, passthrough), -1
+            )
+
+        query, key = prepare(query, self.q_norm), prepare(key, self.k_norm)
+        selected, _ = self.indexer(
+            projected, positions, self.topk_indices_buffer[:size], attn=self
+        )
+        self.impl.do_kv_cache_update(
+            self,
+            key.contiguous(),
+            value.contiguous(),
+            self.kv_cache,
+            main.slot_mapping[:size],
+        )
+
+        end = main.max_seq_len
+        pages = self.kv_cache.transpose(1, 2)
+        offsets = torch.arange(end, device=query.device)
+        page_ids = main.block_table[0, offsets // pages.size(1)].long()
+        valid = offsets <= pos[-1]
+        page_ids = torch.where(valid, page_ids, 0)
+        rows = pages[page_ids, offsets % pages.size(1)]
+        rows = torch.where(valid[:, None, None], rows, 0)
+        keys, values = rows.split(self.head_dim, -1)
+        repeat = self.num_heads // self.num_kv_heads
+        keys = keys.transpose(0, 1).repeat_interleave(repeat, 0)
+        values = values.transpose(0, 1).repeat_interleave(repeat, 0)
+        group = self.indexer.compress_ratio
+        # Bound the temporary dense attention scores for large prefill chunks.
+        query_chunk = max(1, (1 << 27) // (end * self.num_heads))
+        outputs = []
+        for start in range(0, size, query_chunk):
+            chunk = slice(start, start + query_chunk)
+            causal = offsets[None, :] <= pos[chunk, None]
+            if end > group * self.indexer.block_topk:
+                complete = (pos[chunk] + 1) // group
+                groups = (end + group - 1) // group
+                allowed = torch.zeros(
+                    (complete.size(0), groups + 1),
+                    device=query.device,
+                    dtype=torch.bool,
+                )
+                blocks = selected[chunk].long()
+                allowed.scatter_(
+                    1,
+                    torch.where(
+                        (blocks >= 0) & (blocks < complete[:, None]), blocks, groups
+                    ),
+                    True,
+                )
+                causal &= allowed[:, offsets // group] | (
+                    offsets[None, :] >= complete[:, None] * group
+                )
+            scores = (
+                query[chunk].transpose(0, 1) @ keys.transpose(-1, -2)
+            ) * self.head_dim**-0.5
+            scores = scores.masked_fill(~causal, torch.finfo(scores.dtype).min)
+            probs = scores.softmax(-1, dtype=torch.float32).to(query.dtype)
+            outputs.append((probs @ values).transpose(0, 1))
+        output = torch.cat(outputs, dim=0).contiguous() * gate.sigmoid()
+        return F.linear(output.flatten(1), self.o_proj.weight)
+
+
+class ReferenceDecoderLayer(Qwen4ExpDecoderLayer):
+    ple_cls = ReferencePLE
+    gdn_cls = ReferenceGDN
+    qsa_cls = ReferenceQSA
+    moe_cls = ReferenceMoE
+    residual_cls = ReferenceResidual
+
+    def __init__(self, vllm_config, *, projections, **kwargs):
+        super().__init__(vllm_config, **kwargs)
+        self.mlp.projections = projections
+
+    @classmethod
+    def factory(cls, config):
+        cls.validate_config(config)
+        text = config.model_config.hf_text_config
+        capacity = config.scheduler_config.max_num_batched_tokens
+        fp8 = config.quant_config is not None
+        dtype = torch.float32 if fp8 else torch.bfloat16
+        width = text.moe_intermediate_size
+        projections = (
+            ExpertLinear(
+                capacity, text.hidden_size, width if fp8 else 2 * width, dtype
+            ),
+            ExpertLinear(capacity, width, text.hidden_size, dtype),
+        )
+        return partial(cls, projections=projections)
+
+    @staticmethod
+    def validate_config(config: VllmConfig) -> None:
+        if (
+            config.model_config.dtype != torch.bfloat16
+            or config.cache_config.cache_dtype != "auto"
+            or config.attention_config.indexer_kv_dtype not in ("auto", "fp8")
+        ):
+            raise ValueError(
+                "Qwen4 reference arithmetic requires BF16 activations, "
+                "BF16 attention KV and a BF16 or E4M3 indexer"
+            )
+        quant = config.quant_config
+        if quant is not None:
+            from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
+
+            if (
+                not isinstance(quant, Fp8Config)
+                or quant.weight_block_size != [128, 128]
+                or quant.activation_scheme != "dynamic"
+                or is_deep_gemm_e8m0_used()
+            ):
+                raise ValueError(
+                    "Qwen4 reference FP8 requires 128-by-128 weight blocks "
+                    "and dynamic FP32 activation scales"
+                )
+        if (
+            config.parallel_config.world_size != 1
+            or config.parallel_config.data_parallel_size != 1
+            or config.scheduler_config.max_num_seqs != 1
+            or not config.model_config.enforce_eager
+        ):
+            raise ValueError(
+                "Qwen4 reference arithmetic requires one eager sequence on a single GPU"
+            )
+        if (
+            config.speculative_config
+            or config.lora_config
+            or config.cache_config.enable_prefix_caching
+            or config.cache_config.enable_extensible_kv_cache
+        ):
+            raise ValueError(
+                "Qwen4 reference arithmetic requires base weights, MTP off "
+                "and prefix caching off"
+            )
+        if (
+            config.kernel_config.moe_backend != "triton"
+            or config.kernel_config.sparse_indexer_topk_backend != "torch"
+            or torch.get_float32_matmul_precision() != "highest"
+        ):
+            raise ValueError(
+                "Qwen4 reference arithmetic requires Triton expert layout, Torch top-k "
+                "and highest FP32 matmul precision"
+            )
+        mm_config = config.model_config.multimodal_config
+        if mm_config is not None and not mm_config.language_model_only:
+            raise ValueError(
+                "Qwen4 reference arithmetic currently requires language_model_only"
+            )

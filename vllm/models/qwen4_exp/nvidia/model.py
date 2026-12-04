@@ -267,6 +267,12 @@ def get_qsa_topk_buffer_width(config: Qwen4ExpTextConfig) -> int:
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
+    ple_cls = Qwen4ExpPLELayer
+    gdn_cls = QwenGatedDeltaNetAttention
+    qsa_cls = Qwen4ExpQSAAttention
+    moe_cls = Qwen4ExpSparseMoeBlock
+    residual_cls = GatedResidual
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -294,7 +300,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 abs_id: idx for idx, abs_id in enumerate(ple_layer_ids_sorted)
             }
             ple_dense_layer_id = ple_dense_layer_id_map[self.layer_idx + 1]
-            self.ple = Qwen4ExpPLELayer(
+            self.ple = self.ple_cls(
                 config,
                 vllm_config=vllm_config,
                 layer_idx=self.layer_idx,
@@ -304,7 +310,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
 
         if layer_type == "linear_attention":
-            self.linear_attn = QwenGatedDeltaNetAttention(
+            self.linear_attn = self.gdn_cls(
                 config,
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
@@ -326,7 +332,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             else:
                 if topk_indices_buffer is None:
                     raise ValueError("QSA layers require a shared top-k buffer")
-                self.self_attn = Qwen4ExpQSAAttention(
+                self.self_attn = self.qsa_cls(
                     vllm_config=vllm_config,
                     config=config,
                     layer_id=self.layer_idx,
@@ -342,7 +348,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS:
             self.mlp = Qwen4ExpMegaMoeBlock(vllm_config, prefix=f"{prefix}.mlp")
         else:
-            self.mlp = Qwen4ExpSparseMoeBlock(
+            self.mlp = self.moe_cls(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.mlp",
                 reduce_results=not self.use_hc_sequence_parallel,
@@ -356,11 +362,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
         )
-        self.attn_hyper_connection = GatedResidual(
+        self.attn_hyper_connection = self.residual_cls(
             hc_config,
             prefix=maybe_prefix(prefix, "attn_hyper_connection"),
         )
-        self.mlp_hyper_connection = GatedResidual(
+        self.mlp_hyper_connection = self.residual_cls(
             hc_config,
             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
         )
@@ -532,9 +538,25 @@ class Qwen4ExpModel(nn.Module):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        make_decoder = Qwen4ExpDecoderLayer
+        residual_cls = Qwen4ExpDecoderLayer.residual_cls
+        settings = vllm_config.additional_config
+        use_reference = (
+            settings.get("qwen4_reference_arithmetic", False)
+            if isinstance(settings, dict)
+            else False
+        )
+        if not isinstance(use_reference, bool):
+            raise ValueError("qwen4_reference_arithmetic requires a boolean")
+        if use_reference:
+            from .reference_arithmetic import ReferenceDecoderLayer
+
+            make_decoder = ReferenceDecoderLayer.factory(vllm_config)
+            residual_cls = ReferenceDecoderLayer.residual_cls
+
         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
             layer_idx = extract_layer_index(prefix)
-            return Qwen4ExpDecoderLayer(
+            return make_decoder(
                 vllm_config,
                 layer_type=config.layer_types[layer_idx],
                 prefix=prefix,
@@ -564,7 +586,7 @@ class Qwen4ExpModel(nn.Module):
                 rms_norm_eps=config.rms_norm_eps,
                 hc_per_branch_norm=True,
             )
-            self.hyper_connection_mixer = GatedResidual(
+            self.hyper_connection_mixer = residual_cls(
                 hc_config,
                 use_combine=False,
                 prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
