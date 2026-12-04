@@ -173,3 +173,28 @@ run and amplify the final divergence. The independent gate above always
 computes its own routing. Reproduce the diagnostic in
 `vllm-moe-routes.edeya3` using `run-routes.sh`. The per-layer results are
 in `baseline.json` and `baseline-replay.json`.
+
+## Upstream Qwen4 MoE comparison
+
+The PCC branch rebased onto upstream `5f2143010`, which includes the
+official Qwen4 MoE loader and model changes from
+[PR 71659](https://github.com/vllm-project/vllm/pull/71659).
+The probe at `20a468bb7` now lets the official checkpoint select
+`Qwen4MoeForConditionalGeneration`. The previous local loader is available
+on `backup/pcc-qwen4-before-upstream-20261204`.
+
+A first comparison ran the merged model code at `937ab3837`, the PCC
+stable QSA change, and the installed day-zero CUDA libraries on `llm-60`.
+All four rows were finite and agreed with independent Torch on top-1.
+
+| Checkpoint | Tokens | Maximum absolute error | RMS error | Gate |
+| --- | ---: | ---: | ---: | --- |
+| BF16 | 67 | 2.79492188 | 0.459849 | Failed |
+| BF16 | 2,055 | 3.14062500 | 0.520325 | Failed |
+| FP8 | 67 | 2.93066406 | 0.452250 | Failed |
+| FP8 | 2,055 | 2.81250000 | 0.568269 | Failed |
+
+The measurements are in `vllm-upstream-qwen4.Vurq6Y/pilot-results`.
+Each fixture has a captured vLLM frontier and its own independent Torch
+row and report. Run `bash test-upstream.sh pilot` in that evidence directory's
+parent to repeat the comparison.
