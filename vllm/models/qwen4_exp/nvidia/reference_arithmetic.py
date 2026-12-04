@@ -57,6 +57,27 @@ class ReferenceResidual(GatedResidual):
 
 class ReferenceMoE(Qwen4ExpSparseMoeBlock):
     def forward(self, hidden_states, already_sequence_parallel=False):
+        if self.decode_graph is None and hidden_states.shape[0]:
+            # Capture during the runner's memory profile, before it sizes the KV pool.
+            self._capture_decode(hidden_states[:1])
+        if hidden_states.shape[0] == 1:
+            self.decode_input.copy_(hidden_states)
+            self.decode_graph.replay()
+            return self.decode_output.clone()
+        return self._compute(hidden_states)
+
+    def _capture_decode(self, row):
+        self.decode_input = torch.empty_like(row)
+        self.decode_input.copy_(row)
+        self._compute(self.decode_input)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(
+            graph, pool=self.decode_pool, stream=self.projections[0].stream
+        ):
+            self.decode_output = self._compute(self.decode_input)
+        self.decode_graph = graph
+
+    def _compute(self, hidden_states):
         experts = self.experts.routed_experts
         scores = F.linear(hidden_states, self.gate.weight)
         weights, ids = (
@@ -82,6 +103,7 @@ class ReferenceMoE(Qwen4ExpSparseMoeBlock):
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "", reduce_results=True):
         super().__init__(vllm_config, prefix=prefix, reduce_results=reduce_results)
+        self.decode_graph = None
         self.config_norm_topk = vllm_config.model_config.hf_text_config.norm_topk_prob
 
 
@@ -379,9 +401,10 @@ class ReferenceDecoderLayer(Qwen4ExpDecoderLayer):
     moe_cls = ReferenceMoE
     residual_cls = ReferenceResidual
 
-    def __init__(self, vllm_config, *, projections, **kwargs):
+    def __init__(self, vllm_config, *, projections, decode_pool, **kwargs):
         super().__init__(vllm_config, **kwargs)
         self.mlp.projections = projections
+        self.mlp.decode_pool = decode_pool
 
     @classmethod
     def factory(cls, config):
@@ -397,7 +420,9 @@ class ReferenceDecoderLayer(Qwen4ExpDecoderLayer):
             ),
             ExpertLinear(capacity, width, text.hidden_size, dtype),
         )
-        return partial(cls, projections=projections)
+        return partial(
+            cls, projections=projections, decode_pool=torch.cuda.graph_pool_handle()
+        )
 
     @staticmethod
     def validate_config(config: VllmConfig) -> None:

@@ -20,15 +20,19 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--oracle", type=Path, required=True)
+    parser.add_argument("--short-oracle", type=Path)
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
     backend = PCCBackend(args.model, 2071, trust_remote_code=True)
     try:
+        graphs = backend.work_counters()["reference_expert_graphs_at_open"]
+        assert graphs == backend._text["num_hidden_layers"]
         model = PCCBranchingModel(args.directory / "store", backend, backend.profile)
         rows = json.loads(args.oracle.read_text())["branches"]["left"]["rows"]
         if args.mode == "capture":
             prefix = (FIXTURE * (2055 // len(FIXTURE) + 1))[:2055]
             root = model.create(prefix)
+            assert row_digest(model.next_logits(root)) == rows[0]
             start = model.start_generation(root, {"allowed": [123]}, "turn")
             model.store.fork("turn", start)
             emitted = []
@@ -50,6 +54,16 @@ def main():
                 reference.snapshot_id
             )
             receipt = model.save_branch("turn", 0, turn.snapshot_id, "interrupt")
+            if args.short_oracle:
+                short = json.loads(args.short_oracle.read_text())
+                short_root = model.create(prefix[:67])
+                assert (
+                    row_digest(model.next_logits(short_root)) == short["row_sha256"][0]
+                )
+                greedy = model.start_generation(short_root, {"temperature": 0}, "short")
+                short_turn = model.generate_turn(greedy, 3)
+                assert list(short_turn.token_ids) == short["token_ids"][:3]
+                assert row_digest(short_turn.logits) == short["row_sha256"][3]
             write_json(
                 args.directory / "turn.json",
                 dict(
@@ -58,6 +72,7 @@ def main():
                     after=after,
                     receipt=receipt,
                     worker=backend.native_pid,
+                    expert_graphs=graphs,
                 ),
             )
         else:

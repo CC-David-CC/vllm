@@ -91,6 +91,14 @@ class PCCWorker:
         self._pcc_images: dict[str, _Image] = {}
         self._pcc_forward_tokens = 0
         self._pcc_frontier_exports = 0
+        self._pcc_decode_graphs = 0
+        if reference:
+            from vllm.models.qwen4_exp.nvidia.reference_arithmetic import ReferenceMoE
+
+            self._pcc_decode_graphs = sum(
+                isinstance(module, ReferenceMoE) and module.decode_graph is not None
+                for module in runner.model.modules()
+            )
         self._pcc_profile = profile(runner)
         self._pcc_profile.pop("model")
         self._pcc_profile["source_version"] = __version__
@@ -129,6 +137,7 @@ class PCCWorker:
             "images": len(self._pcc_images),
             "free_pages": self._pcc_manager.block_pool.get_num_free_blocks(),
             "frontier_rows_exported": self._pcc_frontier_exports,
+            "reference_expert_graphs_at_open": self._pcc_decode_graphs,
         }
 
     def pcc_drop(self, handles):
