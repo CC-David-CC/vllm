@@ -13,11 +13,12 @@ import torch
 
 from vllm import SamplingParams, __version__
 from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
-from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_snapshot import ResidentKVSnapshot
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request
+from vllm.v1.structured_output import StructuredOutputManager
 
 from .checkpoint import CHECKPOINT_VERSION, VOCAB_SIZE, digest
 from .state import (
@@ -34,6 +35,7 @@ from .state import (
     validate_page_state,
     zero_private_pages,
 )
+from .turn import NativeTurn
 
 
 @dataclass
@@ -61,16 +63,19 @@ class PCCWorker:
                 "PCC requires the qualified single-sequence reference profile"
             )
         size, hash_size = resolve_kv_cache_block_sizes(runner.kv_cache_config, config)
-        self._pcc_manager = KVCacheManager(
+        self._pcc_scheduler = Scheduler(
+            config,
             runner.kv_cache_config,
-            runner.model_config.max_model_len,
+            StructuredOutputManager(config),
             size,
             hash_size,
-            enable_caching=False,
         )
+        self._pcc_manager = self._pcc_scheduler.kv_cache_manager
+        self._turn = NativeTurn(self)
         self._pcc_views = CacheViews(runner).views
         self._pcc_images: dict[str, _Image] = {}
         self._pcc_forward_tokens = 0
+        self._pcc_frontier_exports = 0
         self._pcc_profile = profile(runner)
         self._pcc_profile.pop("model")
         self._pcc_profile["source_version"] = __version__
@@ -85,12 +90,25 @@ class PCCWorker:
         )
         return os.getpid(), self._pcc_profile
 
+    def pcc_turn_begin(self, parent, first, allowed):
+        self._turn.begin(parent, first, allowed)
+
+    def pcc_turn_next(self):
+        return self._turn.next()
+
+    def pcc_turn_finish(self):
+        return self._turn.finish()
+
+    def pcc_turn_drop(self):
+        self._turn.drop()
+
     def pcc_stats(self):
         return {
             "forward_tokens": self._pcc_forward_tokens,
             "consumed_tokens": self._pcc_forward_tokens,
             "images": len(self._pcc_images),
             "free_pages": self._pcc_manager.block_pool.get_num_free_blocks(),
+            "frontier_rows_exported": self._pcc_frontier_exports,
         }
 
     def pcc_drop(self, handles):
@@ -112,6 +130,7 @@ class PCCWorker:
         raw = frontier.numpy().tobytes()
         owner = ResidentKVSnapshot.take(self._pcc_manager, request)
         self._pcc_images[handle] = _Image(owner, tables, frontier)
+        self._pcc_frontier_exports += 1
         return {
             "handle": handle,
             "count": len(owner.prefix),

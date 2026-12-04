@@ -196,10 +196,10 @@ class PCCBackend:
     def contract_fields(self):  # unref: ignore[unused-method]
         return {"tokenizer_identity": self._tokenizer_id}
 
-    def piece(self, token):  # unref: ignore[unused-method]
+    def piece(self, token):
         return self._decode_token(token)
 
-    def is_eog(self, token):  # unref: ignore[unused-method]
+    def is_eog(self, token):
         return token in self._eos
 
     @contextmanager
@@ -250,6 +250,34 @@ class PCCBackend:
 
     def logits(self, lease):
         return self.export(lease).frontier
+
+    @contextmanager
+    def native_turn(self, lease, first, allowed):
+        image = self.export(lease)
+        self._rpc(PCCWorker.pcc_turn_begin, image.handle, first, allowed)
+        try:
+            yield
+        finally:
+            self._rpc(PCCWorker.pcc_turn_drop)
+
+    def next_turn_token(self, lease):
+        self._require_lease(lease)
+        return self._rpc(PCCWorker.pcc_turn_next)
+
+    def finish_turn(self, lease, tokens):
+        from context_time_travel.execution_receipt import tokens_digest
+
+        parent = self.export(lease)
+        pos = len(parent.history)
+        result = self._rpc(PCCWorker.pcc_turn_finish)
+        lease.image = self._image(result, parent.history + tuple(tokens))
+        self.last_execution_receipt = {
+            "operator": "direct-decode",
+            "position": pos,
+            "count": len(tokens),
+            "tokens_sha256": tokens_digest(tokens),
+            "chunks": [[pos + i, 1] for i in range(len(tokens))],
+        }
 
     def export(self, lease):
         self._require_lease(lease)

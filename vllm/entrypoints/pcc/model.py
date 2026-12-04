@@ -7,13 +7,86 @@ import os
 import struct
 import time
 from concurrent.futures import CancelledError
+from dataclasses import dataclass, field
 
 from context_time_travel import controller
 from context_time_travel.real import BranchingModel
 from context_time_travel.store import IntegrityError, InvalidOperation, _json_bytes
 
 
+@dataclass(frozen=True)
+class TurnResult:
+    snapshot_id: str
+    token_ids: tuple[int, ...]
+    interrupted: bool
+    logits: tuple[float, ...] = field(repr=False)
+
+
 class PCCBranchingModel(BranchingModel):
+    def generate_turn(self, snapshot, max_tokens, *, on_token=None, interrupted=None):
+        """Stream accepted tokens and publish one consumed checkpoint in RAM."""
+        if type(max_tokens) is not int or max_tokens < 0:
+            raise ValueError("Expected a nonnegative native turn budget")
+        self.store.authorize(snapshot, "append")
+        decoder = self.controller(snapshot)
+        stopped = interrupted is not None and interrupted()
+        if not max_tokens or stopped or decoder["status"] == "stopped":
+            return TurnResult(snapshot, (), bool(stopped), self.next_logits(snapshot))
+        if decoder.get("schema") != 1 or decoder["status"] != "active":
+            raise InvalidOperation("A native turn requires an active text controller")
+        policy = decoder["policy"]
+        allowed = policy["allowed"]
+        if (
+            policy["grammar"] is not None
+            or policy["repetition_penalty"] != 1
+            or (policy["temperature"] != 0 and len(allowed) != 1)
+        ):
+            raise InvalidOperation(
+                "Native turns currently support greedy or forced text"
+            )
+        history = self.history(snapshot)
+        if len(history) + max_tokens > self.profile["execution"]["capacity"]:
+            raise InvalidOperation("Native turn exceeds the model context")
+        native_allowed = None if len(allowed) == self.backend.vocab_size else allowed
+        tokens = []
+        with self.materialize(snapshot) as (lease, frontier):
+            token, decoder = controller.choose(frontier, decoder)
+            with self.backend.native_turn(lease, token, native_allowed):
+                while True:
+                    tokens.append(token)
+                    decoder = controller._consume_owned(
+                        decoder,
+                        token,
+                        self.backend.piece(token),
+                        self.backend.is_eog(token),
+                    )
+                    if on_token is not None:
+                        on_token(token)
+                    stopped = interrupted is not None and interrupted()
+                    if (
+                        stopped
+                        or len(tokens) == max_tokens
+                        or decoder["status"] == "stopped"
+                    ):
+                        break
+                    token = self.backend.next_turn_token(lease)
+                    if policy["temperature"] != 0:
+                        # A forced categorical draw still advances the HMAC cursor.
+                        expected, decoder = controller.choose({token: 0.0}, decoder)
+                        if token != expected:
+                            raise IntegrityError(
+                                "Native token differs from forced support"
+                            )
+                self.backend.finish_turn(lease, tokens)
+                self._lease_fault("after_token_consume")
+                history += tuple(tokens)
+                schedule = self._completed_schedule(
+                    self.cache[snapshot].execution_schedule, history
+                )
+                saved = self._save(lease, history, schedule)
+            target = self._publish_feed(snapshot, tuple(tokens), decoder, saved)
+        return TurnResult(target, tuple(tokens), bool(stopped), saved.frontier)
+
     def rebuild_materialization(
         self,
         snapshot,
