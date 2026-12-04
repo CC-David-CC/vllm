@@ -257,6 +257,53 @@ flags=(--model "$model" --engram gpu --indexer-dtype fp8 --moe-backend triton
     --model "$model" --embedding "$embedding" --output "$trial/independent"
 ```
 
+### Sparse block selection on the long FP8 image prompt
+
+The first changed block selection was at decoder layer 3, logical position
+2,054. With identical projected indexer inputs, the vLLM reference worker
+excluded compressed block 328 and Torch excluded block 152. The first
+three expert layers had identical input and output rows. In layer 3,
+the input to the expert block had already changed at that one position.
+
+Commit `e7277c398` uses the reference attention's BF16 rotary arithmetic
+for the image-enabled sparse indexer's queries and pooled keys. It rounds
+each product before adding the two rotated components. It retains vLLM's
+paged indexer, scoring, stable selection and cache layout. A controlled
+replay changed only that rotary calculation. Three of the 80 inspected
+mask sets differed before the change and all 80 matched afterward.
+Every expert input and output row across 40 layers then matched the
+independent run's per-token hashes. The original full-row FP8 SHA-256
+changed to the independent Torch value
+`79390b5a2c44934213d85aeb11feb5534b5b6612b1aab5c11a61a6768f153d20`.
+The original and controlled traces are under `vllm-mixed-qsa.LD1ahs`
+in `audit-image.sh`, `compare-audit.py` and `audit-summary.json`.
+
+On the committed numerical path all four image frontiers matched their
+previously saved independent Torch rows byte for byte. In all four runs
+the original and fresh-process continuation and ordinary public generation
+matched across nine full rows, with zero prefix work during restore.
+`qualify.sh`, `qualify-remaining.sh` and the four `*-oracle.json`
+files in `vllm-image-indexer.PKmXTC` reproduce these comparisons.
+
+The image-enabled worker also ran the two original plain-text prompts
+through public generation. Both precisions matched all nine historical
+text-only rows at 67 positions. On the 2,055-token text fixture, both
+matched the independent frontier. Comparing later rows against the old
+text-only execution profile first found a difference at decode step one
+for FP8 and step five for BF16. Commit `680a608aa` gives the corrected
+image execution profile its own disk identity, `exact-shape-image-rope-v1`.
+The text-only profile continues to use `exact-shape-v1`.
+
+At `680a608aa`, each new 2,055-position image checkpoint was opened in a
+fresh GPU worker. The worker first attempted the old image checkpoint
+at the same position and precision. The arithmetic identifier was the
+only differing profile field. Each attempt refused before any forward
+or request registration. Each worker then opened its current checkpoint,
+performed zero prefix forwards and reproduced all nine public logit rows.
+The new files held 159,445,528 bytes for FP8 and 161,882,592 for BF16.
+`vllm-bound-image-profile.37Ol2Z/bound.sh` and the two
+`incompatible.json` receipts record both cases.
+
 ## Open scope
 
 The two-candidate coding workflow has been exercised on FP8. The BF16
