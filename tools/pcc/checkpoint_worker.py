@@ -3,22 +3,30 @@
 """Isolated vLLM worker for PCC checkpoint qualification."""
 
 import importlib.metadata
-import json
 import os
 from collections import defaultdict
 from dataclasses import replace
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import torch
+from checkpoint_io import (
+    CHECKPOINT_VERSION,
+    VOCAB_SIZE,
+    canonical_json,
+    digest,
+    read_manifest,
+    sha256_file,
+)
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from vllm import SamplingParams
+from vllm import SamplingParams, __version__
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
+from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
@@ -26,21 +34,6 @@ from vllm.v1.request import Request
 
 REQUEST_ID = "pcc-exact-probe"
 CONTINUATION = 8
-VOCAB_SIZE = 248_320
-CHECKPOINT_VERSION = 1
-
-
-def canonical_json(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
-
-
-def digest(tensor):
-    return sha256(tensor.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
-
-
-def sha256_file(path):
-    with path.open("rb") as source:
-        return file_digest(source, "sha256").hexdigest()
 
 
 class CacheViews(OffloadingConnectorWorker):
@@ -268,17 +261,6 @@ def atomic_save(path, state, manifest=None):
         os.close(directory)
 
 
-def read_manifest(checkpoint):
-    metadata = checkpoint.metadata() or {}
-    encoded = metadata.get("pcc_probe", "")
-    if sha256(encoded.encode()).hexdigest() != metadata.get("pcc_digest"):
-        raise ValueError("Checkpoint manifest digest mismatch")
-    manifest = json.loads(encoded)
-    if not isinstance(manifest, dict) or manifest.get("version") != CHECKPOINT_VERSION:
-        raise ValueError("Missing or unsupported PCC probe checkpoint manifest")
-    return manifest
-
-
 def read_state(path):
     with safe_open(str(path), framework="pt") as checkpoint:
         manifest = read_manifest(checkpoint)
@@ -306,10 +288,23 @@ class CheckpointWorker:
             )
         path = Path(path)
         settings = profile(runner)
+        fp8_e8m0 = (
+            is_deep_gemm_e8m0_used()
+            if runner.model_config.quantization == "fp8"
+            else None
+        )
         if mode == "reopen":
             manifest, state = read_state(path)
             if canonical_json(manifest.get("profile")) != canonical_json(settings):
                 raise ValueError("Checkpoint profile differs from the live engine")
+            if manifest.get("source_version", __version__) != __version__:
+                raise ValueError(
+                    "Checkpoint vLLM source version differs from the worker"
+                )
+            if "fp8_e8m0" in manifest and manifest["fp8_e8m0"] != fp8_e8m0:
+                raise ValueError(
+                    "Checkpoint FP8 scale format differs from the live engine"
+                )
             prefix = manifest.get("prefix")
             seed = manifest.get("seed")
             if type(seed) is not int or not 0 <= seed < VOCAB_SIZE:
@@ -339,6 +334,7 @@ class CheckpointWorker:
         )
         result = {
             "pid": os.getpid(),
+            "source_version": __version__,
             "tables": tables,
             "rows": rows,
             "profile": settings,
@@ -358,6 +354,8 @@ class CheckpointWorker:
                 state,
                 dict(
                     version=CHECKPOINT_VERSION,
+                    source_version=__version__,
+                    fp8_e8m0=fp8_e8m0,
                     profile=settings,
                     prefix=prefix,
                     block_ids=tables,

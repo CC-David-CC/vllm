@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 
 import torch
-from checkpoint_worker import CONTINUATION, VOCAB_SIZE, digest, read_manifest
+from checkpoint_io import VOCAB_SIZE, digest, read_manifest
+from checkpoint_worker import CONTINUATION
 from safetensors import safe_open
 from safetensors.torch import load_file
 
@@ -26,6 +27,8 @@ def compare(directory):
     assert capture["frontier_sha256"] == reopen["frontier_sha256"]
     assert capture["seed"] == reopen["seed"]
     assert capture["prefix_length"] == reopen["prefix_length"]
+    if "source_version" in capture:
+        assert capture["source_version"] == reopen["source_version"]
     length = capture["prefix_length"]
     assert len(capture["continuation"]) == len(reopen["continuation"]) == CONTINUATION
     reference = load_file(str(directory / "capture-continuation.safetensors"))
@@ -60,7 +63,7 @@ def compare(directory):
         for position in step["forward_positions"]
     ]
     result = {
-        "version": capture["profile"]["version"],
+        "version": capture.get("source_version", capture["profile"]["version"]),
         "frontier_tokens": length,
         "source_worker_pid": capture["pid"],
         "restored_worker_pid": reopen["pid"],

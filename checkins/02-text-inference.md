@@ -1,6 +1,6 @@
 # 02 Text inference
 
-Status pending. The independent BF16 numerical gate failed.
+Status pending. Both BF16 and FP8 exceed the independent full-logit limits.
 
 The vLLM worker records all 248,320 raw logits before sampler masking. Tests
 must use the same official checkpoint, consumed token IDs, precision, cache
@@ -57,8 +57,7 @@ and causal convolution. Further layer comparison is required.
 
 The measured runs use the installed vLLM `0.1.dev26393+gf247de72b` build on
 `llm-60` and the fork's Python source linked against that build's CUDA
-extensions. The independent FP8 comparisons and the full fork build
-qualification remain pending. The BF16 comparison is in
+extensions. The BF16 comparison is in
 `independent-bf16-2055.json` in the same evidence directory.
 
 ## Short BF16 comparison
@@ -95,3 +94,82 @@ Matching projection packing, convolution and gate precision in the Torch
 diagnostic reduced the 67-token full-logit error to 2.83594 maximum and
 0.47823 RMS. Four of the top five tokens matched. This run is in
 `vllm-torch-layer.jfcdOz/hc-gdn-match/result.json`.
+
+## FP8 comparison
+
+On the fork's Python source and the installed CUDA libraries, both FP8
+comparisons used BF16 attention KV, E4M3 indexer queries and keys, and
+Triton GDN and MoE. The expert weights use 128-by-128 scale blocks. The
+expert inputs and intermediate activations use E4M3 with dynamic FP32
+scales per 128 values (`VLLM_USE_DEEP_GEMM_E8M0=0`). The independent
+Torch implementation reads the original weight scales and quantizes both
+expert activations. All 248,320 logits were finite in each comparison.
+
+| Prefix | vLLM and Torch top-1 | Top-five overlap | Maximum error | RMS error |
+| ---: | ---: | ---: | ---: | ---: |
+| 67 | 123 | 3 | 2.84375 | 0.47160 |
+| 2,055 | 400 | 3 | 2.46875 | 0.57861 |
+
+The original measurements and commands are under
+`vllm-fp8-torch-qual.HDgF3d/{run.sh,67/gate.json,2055/gate.json}`
+in the evidence directory on `llm-60`.
+
+## Native vLLM against independent Torch
+
+The native build at `119e5273f` produced the following measurements. The
+reference reads the official shards directly, streams the Transformers
+decoder one layer at a time, and saves the 248,320-element FP32 output row.
+The vLLM capture supplies the consumed token IDs, execution profile and
+measured frontier. The reference implements the cache precision and stable
+indexer selection in Torch. It uses the Transformers convolution and GDN
+fallbacks and implements the FP8 expert quantization with FP32 scales.
+
+| Checkpoint | Tokens | Top-1 in both runs | Maximum absolute error | RMS error | Gate |
+| --- | ---: | ---: | ---: | ---: | --- |
+| BF16 | 67 | 123 | 3.17578125 | 0.574795 | Failed |
+| BF16 | 2,055 | 400 | 2.64013672 | 0.570589 | Failed |
+| FP8 | 67 | 123 | 2.84375000 | 0.471604 | Failed |
+| FP8 | 2,055 | 400 | 2.46875000 | 0.578607 | Failed |
+
+From the fork, using the native runtime on `llm-60`, reproduce a comparison
+with the commands below. Set `length=2055` for the long fixture. For FP8
+use the official `-FP8` model directory and replace `--engram disk` with
+`--engram gpu --indexer-dtype fp8`.
+
+```bash
+trial=$(mktemp -d)
+model=/mnt/fast_cache/models/Qwen4-35B-A3B
+length=67
+export VLLM_USE_DEEP_GEMM_E8M0=0
+export PYTHONPATH="$PWD/tools/pcc${PYTHONPATH:+:$PYTHONPATH}"
+.venv/bin/python tools/pcc/probe.py capture "$trial" --tokens "$length" \
+    --model "$model" --engram disk --moe-backend triton --gdn-prefill-backend triton
+.venv/bin/python tools/pcc/torch_reference.py "$trial/state.safetensors" \
+    --model "$model" --output "$trial/torch"
+```
+
+`comparison.json` contains both top-five lists, both row digests, measured
+errors and frozen limits. The comparator exits 1 when either error exceeds
+its limit or the finiteness or top-1 check fails. The four reference rows,
+reports and recorded commands are in `vllm-torch-reference.U1TVWZ` under
+the evidence directory. The BF16 2,055-token capture is in the sibling
+`vllm-native-qualification.JERNnS/bf16-medium` directory.
+
+## Where the BF16 short run diverges
+
+On the native build, hooks captured the actual MoE gate inputs, logits,
+expert IDs and weights at each of the 40 layers for all 67 tokens. The
+instrumented vLLM frontier had the same SHA-256 as the original capture.
+With each captured input, independent Torch reproduced every router logit
+and every selected expert set across all 2,680 token-layer pairs. When
+Torch ran from the prompt using its own hidden states, 1,917 of those
+pairs selected a different expert set, including four in the first layer.
+
+In a diagnostic replay, supplying vLLM's choices and routing weights to
+Torch reduced the full-row RMS from 0.574795 to 0.038518 and the maximum
+from 3.17578125 to 0.18359375. Replaying routing still exceeded both
+limits. Earlier numerical differences in hidden states change which experts
+run and amplify the final divergence. The independent gate above always
+computes its own routing. Reproduce the diagnostic in
+`vllm-moe-routes.edeya3` using `run-routes.sh`. The per-layer results are
+in `baseline.json` and `baseline-replay.json`.
