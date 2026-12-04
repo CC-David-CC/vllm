@@ -27,35 +27,41 @@ from vllm.v1.request import Request
 BRANCHES = {"left": 123, "right": 400}
 
 
+def public_trajectory(engine, prefix, tokens, *, trace=False):
+    params = SamplingParams(
+        temperature=0,
+        ignore_eos=True,
+        allowed_token_ids=None if trace else [tokens[0]],
+        trace_decode_token_ids=tokens if trace else None,
+        max_tokens=len(tokens),
+        logprobs=-1,
+        flat_logprobs=True,
+        detokenize=False,
+    )
+    (request,) = engine.generate([{"prompt_token_ids": prefix}], params, use_tqdm=False)
+    (output,) = request.outputs
+    assert request.finished and list(request.prompt_token_ids) == prefix
+    assert list(output.token_ids) == tokens
+    flat = output.logprobs
+    assert flat is not None and len(flat) == len(tokens)
+    hashes = []
+    for start, end in zip(flat.start_indices, flat.end_indices, strict=True):
+        ids = torch.tensor(flat.token_ids[start:end], dtype=torch.long)
+        assert torch.equal(ids.unique(), torch.arange(VOCAB_SIZE))
+        values = torch.tensor(flat.logprobs[start:end], dtype=torch.float32)
+        assert values.isfinite().all()
+        hashes.append(digest(torch.empty(VOCAB_SIZE).scatter_(0, ids, values)))
+    return {"tokens": tokens, "rows": hashes}
+
+
 def public_oracle(engine, prefix):
-    result = {"pid": os.getpid(), "branches": {}}
-    for name, token in BRANCHES.items():
-        params = SamplingParams(
-            temperature=0,
-            ignore_eos=True,
-            allowed_token_ids=[token],
-            max_tokens=CONTINUATION + 1,
-            logprobs=-1,
-            flat_logprobs=True,
-            detokenize=False,
-        )
-        (request,) = engine.generate(
-            [{"prompt_token_ids": prefix}], params, use_tqdm=False
-        )
-        (output,) = request.outputs
-        assert request.finished and list(request.prompt_token_ids) == prefix
-        assert list(output.token_ids) == [token] * (CONTINUATION + 1)
-        flat = output.logprobs
-        assert flat is not None and len(flat) == CONTINUATION + 1
-        hashes = []
-        for start, end in zip(flat.start_indices, flat.end_indices, strict=True):
-            ids = torch.tensor(flat.token_ids[start:end], dtype=torch.long)
-            assert torch.equal(ids.unique(), torch.arange(VOCAB_SIZE))
-            values = torch.tensor(flat.logprobs[start:end], dtype=torch.float32)
-            assert values.isfinite().all()
-            hashes.append(digest(torch.empty(VOCAB_SIZE).scatter_(0, ids, values)))
-        result["branches"][name] = {"tokens": list(output.token_ids), "rows": hashes}
-    return result
+    return {
+        "pid": os.getpid(),
+        "branches": {
+            name: public_trajectory(engine, prefix, [token] * (CONTINUATION + 1))
+            for name, token in BRANCHES.items()
+        },
+    }
 
 
 def check_replay(measured, oracle):

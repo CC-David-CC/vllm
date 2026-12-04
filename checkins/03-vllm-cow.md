@@ -70,6 +70,10 @@ snapshot IDs and all five full logit rows in both precisions.
 Run `bash test-branch-model.sh` under
 `/mnt/fast_cache/work/pcc-qwen4-integration/vllm-pcc-api.e6FIQS` on
 `llm-60`. Each precision has separate `capture.json` and `reopen.json`.
-The mixed-token nested feed has been checked for history and work. Its
-separate public numeric replay and extended controller failure cases
+A separate public vLLM process then forced three tokens 123 followed by
+two tokens 400 using trace replay. At the nested frontier all 248,320
+logits matched the PCC result for both checkpoints. The trace also matched
+the first four left-branch logit rows. Run `bash nested.sh` in the same
+directory for the `nested-oracle` commands and inspect
+`{bf16,fp8}-2055/nested-oracle.json`. Extended controller failure cases
 remain open.

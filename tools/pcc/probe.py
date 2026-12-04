@@ -157,7 +157,7 @@ def make_engine(args, length):
         max_num_batched_tokens=engine_capacity,
         **(
             {"max_logprobs": -1, "logprobs_mode": "raw_logits"}
-            if args.mode in ("public", "cow-oracle")
+            if args.mode in ("public", "cow-oracle", "nested-oracle")
             else {
                 "worker_extension_cls": (
                     "cow_worker.CowWorker"
@@ -166,6 +166,7 @@ def make_engine(args, length):
                 )
             }
         ),
+        enable_trace_replay=args.mode == "nested-oracle",
         enable_prefix_caching=False,
         enable_extensible_kv_cache=False,
         num_gpu_blocks_override=64,
@@ -190,7 +191,7 @@ def run(args):
     directory = args.directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
     checkpoint = directory / "state.safetensors"
-    if args.mode in ("capture", "cow", "cow-oracle"):
+    if args.mode in ("capture", "cow", "cow-oracle", "nested-oracle"):
         length = args.tokens
         assert length > 0
         prefix = (FIXTURE * ((length + len(FIXTURE) - 1) // len(FIXTURE)))[:length]
@@ -199,6 +200,17 @@ def run(args):
             prefix = read_manifest(saved)["prefix"]
         length = len(prefix)
     engine = make_engine(args, length)
+    if args.mode == "nested-oracle":
+        from cow_worker import public_trajectory
+
+        capture = json.loads((directory / "capture.json").read_text())
+        trajectory = public_trajectory(
+            engine, prefix, [123] * 3 + [400] * 3, trace=True
+        )
+        assert trajectory["rows"][:4] == capture["rows"]["left"][:4]
+        assert trajectory["rows"][-1] == capture["nested_row"]
+        write_json(directory / "nested-oracle.json", trajectory)
+        return
     if args.mode in ("cow", "cow-oracle"):
         from cow_worker import public_oracle
 
@@ -221,7 +233,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for name in ("capture", "reopen", "public", "cow", "cow-oracle"):
+    for name in ("capture", "reopen", "public", "cow", "cow-oracle", "nested-oracle"):
         command = commands.add_parser(name)
         command.add_argument("directory", type=Path)
         command.add_argument("--model", type=Path, required=True)
@@ -242,7 +254,7 @@ def main():
         command.add_argument(
             "--gdn-prefill-backend", choices=("auto", "triton"), default="auto"
         )
-    for name in ("capture", "cow", "cow-oracle"):
+    for name in ("capture", "cow", "cow-oracle", "nested-oracle"):
         commands.choices[name].add_argument("--tokens", type=int, required=True)
     commands.add_parser("check").add_argument("directory", type=Path)
     commands.add_parser("cow-check").add_argument("directory", type=Path)
