@@ -204,11 +204,13 @@ def run_step(runner, schedule, expected_position):
     }
 
 
-def new_schedule(prefix, params, tables, seed=None, zero_ids=None):
+def new_schedule(
+    prefix, params, tables, seed=None, zero_ids=None, request_id=REQUEST_ID
+):
     schedule = SchedulerOutput.make_empty()
     schedule.scheduled_new_reqs = [
         NewRequestData(
-            req_id=REQUEST_ID,
+            req_id=request_id,
             prompt_token_ids=prefix,
             mm_features=[],
             sampling_params=params,
@@ -220,7 +222,7 @@ def new_schedule(prefix, params, tables, seed=None, zero_ids=None):
         )
     ]
     count = len(prefix) if seed is None else 1
-    schedule.num_scheduled_tokens = {REQUEST_ID: count}
+    schedule.num_scheduled_tokens = {request_id: count}
     schedule.total_num_scheduled_tokens = count
     schedule.new_block_ids_to_zero = zero_ids
     return schedule

@@ -144,22 +144,11 @@ def public_generation(engine, directory, prefix):
     )
 
 
-def run(args):
+def make_engine(args, length):
     from vllm import LLM
 
-    directory = args.directory.resolve()
-    directory.mkdir(parents=True, exist_ok=True)
-    checkpoint = directory / "state.safetensors"
-    if args.mode == "capture":
-        length = args.tokens
-        assert length > 0
-        prefix = (FIXTURE * ((length + len(FIXTURE) - 1) // len(FIXTURE)))[:length]
-    else:
-        with safe_open(str(checkpoint), framework="pt") as saved:
-            prefix = read_manifest(saved)["prefix"]
-        length = len(prefix)
     engine_capacity = max(length + 16, 256)
-    engine = LLM(
+    return LLM(
         model=str(args.model.resolve()),
         trust_remote_code=True,
         language_model_only=True,
@@ -168,8 +157,14 @@ def run(args):
         max_num_batched_tokens=engine_capacity,
         **(
             {"max_logprobs": -1, "logprobs_mode": "raw_logits"}
-            if args.mode == "public"
-            else {"worker_extension_cls": "checkpoint_worker.CheckpointWorker"}
+            if args.mode in ("public", "cow-oracle")
+            else {
+                "worker_extension_cls": (
+                    "cow_worker.CowWorker"
+                    if args.mode == "cow"
+                    else "checkpoint_worker.CheckpointWorker"
+                )
+            }
         ),
         enable_prefix_caching=False,
         enable_extensible_kv_cache=False,
@@ -189,6 +184,30 @@ def run(args):
             "disk_offload": args.engram == "disk",
         },
     )
+
+
+def run(args):
+    directory = args.directory.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    checkpoint = directory / "state.safetensors"
+    if args.mode in ("capture", "cow", "cow-oracle"):
+        length = args.tokens
+        assert length > 0
+        prefix = (FIXTURE * ((length + len(FIXTURE) - 1) // len(FIXTURE)))[:length]
+    else:
+        with safe_open(str(checkpoint), framework="pt") as saved:
+            prefix = read_manifest(saved)["prefix"]
+        length = len(prefix)
+    engine = make_engine(args, length)
+    if args.mode in ("cow", "cow-oracle"):
+        from cow_worker import public_oracle
+
+        if args.mode == "cow":
+            (result,) = engine.collective_rpc("pcc_cow_probe", args=(prefix,))
+        else:
+            result = public_oracle(engine, prefix)
+        write_json(directory / f"{args.mode}.json", result)
+        return
     if args.mode == "public":
         public_generation(engine, directory, prefix)
         return
@@ -202,7 +221,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for name in ("capture", "reopen", "public"):
+    for name in ("capture", "reopen", "public", "cow", "cow-oracle"):
         command = commands.add_parser(name)
         command.add_argument("directory", type=Path)
         command.add_argument("--model", type=Path, required=True)
@@ -223,10 +242,18 @@ def main():
         command.add_argument(
             "--gdn-prefill-backend", choices=("auto", "triton"), default="auto"
         )
-    commands.choices["capture"].add_argument("--tokens", type=int, required=True)
+    for name in ("capture", "cow", "cow-oracle"):
+        commands.choices[name].add_argument("--tokens", type=int, required=True)
     commands.add_parser("check").add_argument("directory", type=Path)
+    commands.add_parser("cow-check").add_argument("directory", type=Path)
     args = parser.parse_args()
-    if args.mode == "check":
+    if args.mode == "cow-check":
+        from cow_worker import check_replay
+
+        measured = json.loads((args.directory / "cow.json").read_text())
+        oracle = json.loads((args.directory / "cow-oracle.json").read_text())
+        write_json(args.directory / "cow-check.json", check_replay(measured, oracle))
+    elif args.mode == "check":
         compare(args.directory)
     else:
         run(args)
