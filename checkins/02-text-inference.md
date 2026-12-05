@@ -429,3 +429,38 @@ requests. The outputs and timings are in `{fp8,bf16}-public-text.json`.
 A fresh worker using optimized arithmetic refused the eager FP8 disk
 checkpoint before restoring its pages. The error and exit-status audit are
 in `mismatch.log` and `mismatch-exit-status`.
+
+## Independent cached BF16 continuation at 2,055 tokens
+
+The official BF16 checkpoint ran with BF16 attention and indexer KV,
+disk-backed lexical lookup, reference arithmetic and MTP off. vLLM and
+Torch both consumed the original 2,055-token fixture followed by IDs
+400, 493, 5, 123 and 123 in individual forwards. Both started from an
+identical full-vocabulary row. At the first decode step, layer zero had
+identical input and convolution state, while its FP32 GDN recurrent state
+differed by up to 0.0000001192. At layer two, 17 BF16 GDN output values
+changed on identical input, with maximum difference 0.0009765625.
+
+vLLM computed the prediction and readout using batched matrix-vector
+products on value-by-key state. A GPU control transposed the state
+to contiguous key-by-value layout and used the independent decoder's
+elementwise product and key-axis sum. The table compares complete
+248,320-logit rows after each consumed position.
+
+| Position | Original maximum / RMS | Changed reduction maximum / RMS |
+| ---: | ---: | ---: |
+| 2,055 | 0 / 0 | 0 / 0 |
+| 2,056 | 1.71875 / 0.334886 | 0 / 0 |
+| 2,057 | 2.46875 / 0.442078 | 0 / 0 |
+| 2,058 | 2.56250 / 0.453692 | 0 / 0 |
+| 2,059 | 2.25000 / 0.347821 | 0 / 0 |
+| 2,060 | 2.44922 / 0.473852 | 0 / 0 |
+
+Across the prefill and five decoded positions, all 486 sampled module
+boundaries had identical final-position input and output, including all
+40 layers. On `llm-60`, `bash diagnose.sh` repeats either capture in
+the receipt's `control_directory` or `candidate_directory`. Both used
+the source at `cc91a59dd`. Each independent row and both native sequences were read
+back from their saved tensors. This comparison covers incremental BF16
+arithmetic. The compiled FP8 profile is evaluated separately in check-in 04.
+[Measured tensors, diagnostic source hashes and all six rows](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-bf16-cached-gdn-reduction-20261205.json)
