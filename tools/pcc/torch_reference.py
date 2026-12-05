@@ -196,9 +196,7 @@ def nvfp4_cache_values(values):
 
 
 @torch.inference_mode()
-def reference_logits(
-    model, manifest, *, image=None, modality="image", batch_sizes=None
-):
+def reference_head(model, manifest, *, image=None, modality="image", batch_sizes=None):
     if batch_sizes is not None and (
         not batch_sizes
         or image is not None
@@ -347,7 +345,17 @@ def reference_logits(
             mixer = hf.Qwen4ExpTextGatedResidual(config, use_combine=False)
         weights.place(mixer, LANGUAGE + "hyper_connection_mixer.")
         head = weights.tensor("lm_head.weight").to("cuda", torch.bfloat16)
-        return F.linear(mixer(hidden[:, -1:])[0], head).float().cpu()
+        return mixer(hidden[:, -1:])[0], head
+
+
+@torch.inference_mode()
+def reference_logits(
+    model, manifest, *, image=None, modality="image", batch_sizes=None
+):
+    hidden, head = reference_head(
+        model, manifest, image=image, modality=modality, batch_sizes=batch_sizes
+    )
+    return F.linear(hidden, head).float().cpu()
 
 
 def main():
