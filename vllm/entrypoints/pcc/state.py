@@ -23,6 +23,7 @@ from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from .checkpoint import VOCAB_SIZE, canonical_json, digest, read_manifest, sha256_file
 
 REQUEST_ID = "pcc-exact-probe"
+_PAGE_TRANSFER_BYTES = 64 * 1024**2
 
 
 class CacheViews(OffloadingConnectorWorker):
@@ -131,12 +132,24 @@ def page_rows(views, tables, saved_tables=None):
     }
 
 
+def _transfer_batches(tensor, blocks):
+    pages = max(1, _PAGE_TRANSFER_BYTES // tensor[0].nbytes)
+    for start in range(0, len(blocks), pages):
+        batch = slice(start, start + pages)
+        ids = torch.tensor(blocks[batch], device=tensor.device)
+        yield batch, ids
+
+
 def snapshot(views, rows):
     state = {}
     for index, blocks in rows.items():
         tensor = views.tensors[index].tensor
-        ids = torch.tensor(blocks, device=tensor.device)
-        state[f"page_{index}"] = tensor.index_select(0, ids).cpu().contiguous()
+        saved = torch.empty(
+            (len(blocks), tensor.shape[1]), dtype=tensor.dtype, device="cpu"
+        )
+        for batch, ids in _transfer_batches(tensor, blocks):
+            saved[batch].copy_(tensor.index_select(0, ids))
+        state[f"page_{index}"] = saved
     return state
 
 
@@ -173,8 +186,8 @@ def restore(views, rows, state):
     validate_page_state(views, rows, state)
     for index, blocks in rows.items():
         tensor = views.tensors[index].tensor
-        ids = torch.tensor(blocks, device=tensor.device)
-        tensor.index_copy_(0, ids, state[f"page_{index}"].to(tensor.device))
+        for batch, ids in _transfer_batches(tensor, blocks):
+            tensor.index_copy_(0, ids, state[f"page_{index}"][batch].to(tensor.device))
 
 
 def run_step(
