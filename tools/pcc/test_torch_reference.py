@@ -65,6 +65,9 @@ def test_nvfp4_cache_midpoint_ties_choose_even_with_one_scale_per_group():
 
 def test_e4m3_indexer_matches_transformers_compressed_key_rounding():
     config = Qwen4ExpTextConfig(
+        num_hidden_layers=1,
+        layer_types=["indexed_attention"],
+        ple_layer_ids=[],
         hidden_size=16,
         head_dim=16,
         num_attention_heads=1,
@@ -100,3 +103,16 @@ def test_e4m3_indexer_matches_transformers_compressed_key_rounding():
         with patch.object(hf, "apply_rotary_pos_emb", rotate_and_store):
             expected = indexer(hidden, positions, mask, None)
         assert torch.equal(actual, expected)
+        cache = hf.DynamicCache(config=config)
+        start = 0
+        for end in (3, 8, 15, 16):
+            chunk = indexer_mask(
+                indexer,
+                hidden[:, start:end],
+                tuple(t[:, :end] for t in positions),
+                mask[:, :, start:end, :end],
+                cache,
+                dtype=dtype,
+            )
+            assert torch.equal(chunk, expected[:, :, start:end, :end])
+            start = end
