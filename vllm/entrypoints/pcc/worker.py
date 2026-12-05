@@ -16,7 +16,7 @@ from vllm.config.utils import hash_config
 from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 from vllm.v1.core.kv_cache_snapshot import ResidentKVSnapshot
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
@@ -242,32 +242,57 @@ class PCCWorker:
         chunks = []
         mtp = None
 
-        def step(history, tokens, copies=None, *, prefill=False):
+        def step(
+            history,
+            tokens,
+            copies=None,
+            *,
+            prefill=False,
+            new_blocks=None,
+            partial_prefill=False,
+        ):
             nonlocal mtp
             pos = request.num_computed_tokens
-            schedule = new_schedule(
-                history,
-                params,
-                manager.get_block_ids(req_id),
-                seed=None if prefill or not pos else tokens[0],
-                computed=pos,
-                features=features,
-                zero_ids=manager.take_new_block_ids(),
-                request_id=req_id,
-            )
+            if new_blocks is None:
+                schedule = new_schedule(
+                    history,
+                    params,
+                    manager.get_block_ids(req_id),
+                    seed=None if prefill or not pos else tokens[0],
+                    computed=pos,
+                    features=features,
+                    request_id=req_id,
+                )
+            else:
+                schedule = SchedulerOutput.make_empty()
+                schedule.scheduled_cached_reqs = CachedRequestData(
+                    req_ids=[req_id],
+                    new_token_ids=[],
+                    new_block_ids=[new_blocks],
+                    num_computed_tokens=[pos],
+                    num_output_tokens=[0],
+                )
+            schedule.num_scheduled_tokens = {req_id: len(tokens)}
+            schedule.total_num_scheduled_tokens = len(tokens)
+            schedule.new_block_ids_to_zero = manager.take_new_block_ids()
             schedule.kv_cache_block_copies = copies
             schedule.num_spec_tokens_to_schedule = min(
-                self._pcc_depth, manager.max_model_len - pos - len(tokens)
+                0 if partial_prefill else self._pcc_depth,
+                manager.max_model_len - pos - len(tokens),
             )
             logits, actual = run_step(
-                self.model_runner, schedule, pos, keep_logits_on_device=defer_frontier
+                self.model_runner,
+                schedule,
+                pos,
+                keep_logits_on_device=defer_frontier,
+                partial_prefill=partial_prefill,
             )
             self._pcc_forward_tokens += len(actual["forward_ids"])
             if actual["forward_ids"] != list(tokens):
                 raise RuntimeError("vLLM consumed different IDs from PCC history")
-            if self._pcc_depth:
+            if self._pcc_depth and not partial_prefill:
                 mtp = DraftState(
-                    len(tokens),
+                    request.num_prompt_tokens,
                     1,
                     actual["sampled"],
                     pending_drafts(
@@ -284,7 +309,31 @@ class PCCWorker:
             )
             if blocks is None:
                 raise MemoryError("Insufficient pages for PCC input")
-            zero_private_pages(self._pcc_views, blocks.get_block_ids())
+            new_blocks = blocks.get_block_ids()
+            zero_private_pages(self._pcc_views, new_blocks)
+            return new_blocks
+
+        chunk_size = (
+            self.model_runner.vllm_config.scheduler_config.max_num_batched_tokens
+        )
+
+        def prefill(copies=None):
+            for start in range(0, len(ids), chunk_size):
+                tokens = ids[start : start + chunk_size]
+                new_blocks = None
+                if start or image is None:
+                    allocated = allocate(len(tokens))
+                    if start:
+                        new_blocks = allocated
+                frontier = step(
+                    prompt,
+                    tokens,
+                    copies if start == 0 else None,
+                    prefill=True,
+                    new_blocks=new_blocks,
+                    partial_prefill=start + len(tokens) < len(ids),
+                )
+            return frontier
 
         cached = []
         try:
@@ -309,14 +358,15 @@ class PCCWorker:
                     )
                     cached.append(key)
             if image is None:
-                allocate(len(ids))
-                frontier = step(list(ids), ids)
+                frontier = prefill()
             elif additions:
-                with image.pages.writable_fork(request, len(ids)) as copies:
+                with image.pages.writable_fork(
+                    request, min(chunk_size, len(ids))
+                ) as copies:
                     zero_private_pages(
                         self._pcc_views, manager.get_block_ids(req_id), image.tables
                     )
-                    frontier = step(prompt, ids, copies, prefill=True)
+                    frontier = prefill(copies)
             else:
                 for i, token in enumerate(ids):
                     history = list(request.all_token_ids)

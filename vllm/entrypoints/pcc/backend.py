@@ -73,6 +73,8 @@ class PCCBackend:
         mtp_depth: int = 0,
         kv_cache_dtype: Literal["auto", "nvfp4"] | None = None,
         indexer_kv_dtype: Literal["auto", "fp8"] | None = None,
+        prefill_chunk: int | None = None,
+        resident_cache_bytes: int = 4 * 1024**3,
     ):
         from context_time_travel.execution_receipt import (
             DIRECT_RESUME_CONTRACT,
@@ -81,6 +83,13 @@ class PCCBackend:
 
         if type(capacity) is not int or capacity <= 0:
             raise ValueError("PCC capacity must be positive")
+        if prefill_chunk is None:
+            prefill_chunk = capacity
+        if type(prefill_chunk) is not int or not 0 < prefill_chunk <= capacity:
+            raise ValueError("PCC prefill chunk must fit the model context")
+        if type(resident_cache_bytes) is not int or resident_cache_bytes <= 0:
+            raise ValueError("PCC resident cache budget must be positive")
+        self._resident_cache_bytes = resident_cache_bytes
         if execution_profile not in ("reference", "experimental-blackwell-fp8"):
             raise ValueError(f"Unknown PCC execution profile {execution_profile!r}")
         reference = execution_profile == "reference"
@@ -142,7 +151,7 @@ class PCCBackend:
             **engine_options,
             max_model_len=capacity,
             max_num_seqs=1,
-            max_num_batched_tokens=capacity,
+            max_num_batched_tokens=prefill_chunk,
             enable_prefix_caching=False,
             enable_extensible_kv_cache=False,
             gpu_memory_utilization=0.88,
@@ -193,7 +202,7 @@ class PCCBackend:
             exec_config = {
                 "GPU": [0],
                 "capacity": capacity,
-                "prefill_chunk": capacity,
+                "prefill_chunk": prefill_chunk,
                 "resume_contract": DIRECT_RESUME_CONTRACT,
                 "prefill_operator": "layer-prefill",
                 "generated_operator": "direct-decode",
@@ -292,7 +301,7 @@ class PCCBackend:
     def new_cache(self):  # unref: ignore[unused-method]
         from context_time_travel.checkpoint_cache import CheckpointCache
 
-        return CheckpointCache(4 * 1024**3, 128)
+        return CheckpointCache(self._resident_cache_bytes, 128)
 
     def metadata(self, key):
         if key == "general.architecture":

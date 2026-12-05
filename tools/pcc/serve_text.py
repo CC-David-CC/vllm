@@ -31,6 +31,8 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--store", type=Path, required=True)
     parser.add_argument("--capacity", type=int, required=True)
+    parser.add_argument("--prefill-chunk", type=int)
+    parser.add_argument("--resident-cache-bytes", type=int, default=4 * 1024**3)
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--grammar-store", type=Path)
     parser.add_argument(
@@ -69,6 +71,8 @@ def main():
             mtp_depth=args.mtp_depth,
             kv_cache_dtype=args.kv_cache_dtype,
             indexer_kv_dtype=args.indexer_kv_dtype,
+            prefill_chunk=args.prefill_chunk,
+            resident_cache_bytes=args.resident_cache_bytes,
         )
         try:
             model = PCCBranchingModel(args.store, backend, backend.profile)
