@@ -187,16 +187,17 @@ def nvfp4_cache_values(values):
 
 
 @torch.inference_mode()
-def reference_logits(model, manifest, *, image=None):
+def reference_logits(model, manifest, *, image=None, modality="image"):
     profile = manifest["profile"]
     config_json = json.loads((model / "config.json").read_text())
     fp8 = "quantization_config" in config_json
-    e8m0 = manifest.get("fp8_e8m0") is True
+    scale_format = manifest.get("fp8_e8m0", profile.get("fp8_e8m0"))
+    e8m0 = scale_format is True
     if fp8 and (
         config_json["quantization_config"].get("weight_block_size") != [128, 128]
         or config_json["quantization_config"].get("quant_method") != "fp8"
         or not (
-            (profile["moe_backend"] == "triton" and manifest.get("fp8_e8m0") is False)
+            (profile["moe_backend"] == "triton" and scale_format is False)
             or (
                 profile["moe_backend"] == "auto"
                 and e8m0
@@ -231,8 +232,8 @@ def reference_logits(model, manifest, *, image=None):
         stop = start + len(image_embeddings)
         if not 0 <= start < stop <= count or image_positions.shape != positions.shape:
             raise ValueError("Image rows or three-axis positions do not fit the prefix")
-        if not torch.all(tokens[:, start:stop] == config_json["image_token_id"]):
-            raise ValueError("Expected image placeholders at every retained image row")
+        if not torch.all(tokens[:, start:stop] == config_json[modality + "_token_id"]):
+            raise ValueError("Unexpected placeholders at retained embedding rows")
         positions = image_positions.to(device="cuda", dtype=torch.long)
     mask = torch.zeros((1, 1, count, count), device="cuda", dtype=torch.bfloat16)
     mask.masked_fill_(
@@ -328,6 +329,8 @@ def main():
             raise ValueError(f"Reference model metadata differs for {name}")
     image = None
     binding = manifest.get("image")
+    if manifest.get("images"):
+        (binding,) = manifest["images"]
     if bool(args.embedding) != (binding is not None):
         raise ValueError("An image checkpoint requires its bound embedding")
     if binding is not None:
@@ -343,7 +346,12 @@ def main():
             args.embedding, binding, config.text_config.hidden_size, len(prefix)
         )
         image = (binding["offset"], matrix, positions)
-    reference = reference_logits(args.model, manifest, image=image)
+    reference = reference_logits(
+        args.model,
+        manifest,
+        image=image,
+        modality=binding.get("modality", "image") if binding else "image",
+    )
     if reference.shape != measured.shape:
         raise ValueError("Reference and captured vocabularies differ")
     errors = measured.double() - reference.double()

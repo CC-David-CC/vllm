@@ -37,6 +37,7 @@ def main():
         "--vision-config", type=Path, help="PCC retained-image encoder configuration"
     )
     parser.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"))
+    parser.add_argument("--two-frame-video", action="store_true")
     parser.add_argument("--trust-remote-code", action="store_true")
     args = parser.parse_args()
     key = os.environ.get("PCC_API_KEY")
@@ -61,6 +62,7 @@ def main():
             args.capacity,
             trust_remote_code=args.trust_remote_code,
             images=args.vision_config is not None,
+            two_frame_video=args.two_frame_video,
         )
         try:
             model = PCCBranchingModel(args.store, backend, backend.profile)
@@ -91,6 +93,7 @@ def main():
             template,
             model_contract_id=identity["model_contract_id"],
             mixed_inputs=args.vision_config is not None,
+            video=args.two_frame_video,
         )
         preparer = None
         if args.vision_config is not None:

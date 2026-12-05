@@ -69,6 +69,7 @@ class PCCBackend:
         trust_remote_code: bool = False,
         execution_profile: str = "reference",
         images: bool = False,
+        two_frame_video: bool = False,
     ):
         from context_time_travel.execution_receipt import DIRECT_RESUME_CONTRACT
 
@@ -78,10 +79,13 @@ class PCCBackend:
             raise ValueError(f"Unknown PCC execution profile {execution_profile!r}")
         reference = execution_profile == "reference"
         self._mixed = images
+        if two_frame_video and not images:
+            raise ValueError("Two-frame video requires retained media")
         if images and not reference:
             raise ValueError("Retained images require the reference execution profile")
         model = Path(model).resolve(strict=True)
         config = json.loads((model / "config.json").read_text())
+        self._video_token_id = config["video_token_id"] if two_frame_video else None
         fp8 = "quantization_config" in config
         if not reference and not (
             config.get("quantization_config", {}).get("quant_method") == "fp8"
@@ -135,7 +139,9 @@ class PCCBackend:
         self._leases: dict[_Lease, int] = {}
         self._closed = False
         try:
-            self.native_pid, worker = self._rpc(PCCWorker.pcc_open, execution_profile)
+            self.native_pid, worker = self._rpc(
+                PCCWorker.pcc_open, execution_profile, two_frame_video
+            )
             from tiktoken import Encoding
 
             encoding = getattr(self._engine.get_tokenizer(), "model", None)
@@ -188,6 +194,10 @@ class PCCBackend:
                     embedding_width=self._text["hidden_size"],
                     state_format=f"vllm-pcc-image-safetensors-v{CHECKPOINT_VERSION}",
                 )
+            if two_frame_video:
+                from serve.cow_vision import VIDEO_PROTOCOL
+
+                exec_config["video_protocol"] = VIDEO_PROTOCOL
             execution_id = _identity(
                 {
                     "model": model_id,
@@ -464,8 +474,7 @@ class PCCBackend:
             "layer-prefill" if additions or not handle else "direct-decode",
         )
 
-    @staticmethod
-    def _images(history, offset=0):
+    def _images(self, history, offset=0):
         from context_time_travel.vision_execution import placements
 
         return [
@@ -474,6 +483,11 @@ class PCCBackend:
                 height=p["grid_height"],
                 width=p["grid_width"],
                 sha256=p["embedding_sha256"],
+                **(
+                    {"modality": "video"}
+                    if p["pad_token"] == self._video_token_id
+                    else {}
+                ),
             )
             for p in placements(history)
         ]

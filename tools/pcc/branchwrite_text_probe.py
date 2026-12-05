@@ -34,6 +34,7 @@ def service(
     grammar_store=None,
     reasoning_effort=None,
     vision_config=None,
+    two_frame_video=False,
 ):
     log = directory / (stage + ".log")
     args = [
@@ -55,6 +56,8 @@ def service(
         args.extend(["--reasoning-effort", reasoning_effort])
     if vision_config is not None:
         args.extend(["--vision-config", str(vision_config)])
+    if two_frame_video:
+        args.append("--two-frame-video")
     with (
         log.open("w") as writer,
         subprocess.Popen(

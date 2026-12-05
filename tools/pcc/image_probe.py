@@ -35,11 +35,12 @@ def hf_positions(prefix, image, config):
     ids = torch.tensor([prefix])
     modalities = torch.zeros_like(ids)
     start = image["offset"]
-    modalities[:, start : start + h * w] = 1
+    modality = image.get("modality", "image")
+    modalities[:, start : start + h * w] = {"image": 1, "video": 2}[modality]
     positions, _ = Qwen4ExpModel.get_rope_index(
         layout,
         ids,
         modalities,
-        image_grid_thw=torch.tensor([[1, h * merge, w * merge]]),
+        **{modality + "_grid_thw": torch.tensor([[1, h * merge, w * merge]])},
     )
     return positions

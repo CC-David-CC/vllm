@@ -7,7 +7,7 @@ import io
 import json
 import secrets
 import shutil
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from branchwrite.cow_client import CowClient, CowClientError, OperationJournal
@@ -24,7 +24,31 @@ from vllm.entrypoints.pcc.backend import PCCBackend
 from vllm.entrypoints.pcc.model import PCCBranchingModel
 
 
-def reconstruct(directory, model_path, profile, root, child):
+@contextmanager
+def cancel_stream(client, branch, operation):
+    cancelled = []
+
+    def cancel_on_text(_):
+        if not cancelled:
+            cancelled.append(client.cancel_generation(operation))
+
+    observer = CowClient.http(
+        client.endpoint_url,
+        journal=client.journal,
+        api_key=client.transport.api_key,
+        endpoint_pin=client.endpoint_pin,
+        stream_handler=cancel_on_text,
+    )
+    try:
+        yield observer
+    except CowClientError:
+        assert cancelled and not client.operation(operation).durable
+        assert client.head(branch.name) == branch
+    else:
+        raise AssertionError("Cancelled stream published")
+
+
+def reconstruct(directory, model_path, profile, root, child, *, two_frame_video=False):
     original = directory / "store"
     replay = directory / "rebuild"
 
@@ -36,7 +60,13 @@ def reconstruct(directory, model_path, profile, root, child):
     shutil.copytree(original, replay, ignore=keep_embeddings)
     with (
         closing(
-            PCCBackend(model_path, 512, trust_remote_code=True, images=True)
+            PCCBackend(
+                model_path,
+                512,
+                trust_remote_code=True,
+                images=True,
+                two_frame_video=two_frame_video,
+            )
         ) as backend,
         closing(SharedCheckpointPool(256 << 20)) as ram,
         DurableGrammarCatalog(
@@ -63,6 +93,30 @@ def reconstruct(directory, model_path, profile, root, child):
                 assert backend.work_counters()["forward_tokens"] == before
             else:
                 raise AssertionError("Missing numerical checkpoint reopened")
+            manifest_name = sid + ".json"
+            original_files = original / "checkpoints"
+            manifest = json.loads((original_files / manifest_name).read_text())[
+                "manifest"
+            ]
+            numerical_name = manifest["payload_sha256"] + ".state"
+            damaged = replay / "checkpoints" / numerical_name
+            envelope = replay / "checkpoints" / manifest_name
+            shutil.copy2(original_files / numerical_name, damaged)
+            shutil.copy2(original_files / manifest_name, envelope)
+            with damaged.open("r+b") as stream:
+                offset = manifest["state_bytes"] // 2
+                stream.seek(offset)
+                changed = stream.read(1)[0] ^ 1
+                stream.seek(offset)
+                stream.write(bytes([changed]))
+            try:
+                model.restore_checkpoint(sid)
+            except IntegrityError:
+                assert backend.work_counters()["forward_tokens"] == before
+            else:
+                raise AssertionError("Single-byte numerical corruption reopened")
+            envelope.unlink()
+            damaged.unlink()
             saved = Store(original).get_snapshot(sid)["controller"]
             engine = (
                 catalog.resolve(controller=saved).engine
@@ -75,9 +129,6 @@ def reconstruct(directory, model_path, profile, root, child):
             assert receipt["forward_tokens"] == len(model.history(sid))
             assert receipt["frontier_sha256"] == frontier(original, sid)
             assert model.controller(sid) == saved
-            manifest = json.loads(
-                (original / "checkpoints" / (sid + ".json")).read_text()
-            )["manifest"]
             assert (
                 model.prepare_checkpoint(sid).checkpoint.checksum
                 == manifest["payload_sha256"]
@@ -117,13 +168,12 @@ def main():
         im.save(encoded, format="PNG")
         return encoded.getvalue()
 
-    def client(ready, **kwargs):
+    def client(ready):
         return CowClient.http(
             f"http://127.0.0.1:{ready['address'][1]}",
             api_key=key,
             endpoint_pin=ready["execution_profile_id"],
             journal=journal,
-            **kwargs,
         )
 
     def history(sid):
@@ -193,14 +243,7 @@ def main():
         )
         base = a.receipt.branch
         sibling_row = frontier(d / "store", b.receipt.snapshot)
-        cancelled = []
-
-        def cancel_on_text(_):
-            if not cancelled:
-                cancelled.append(c.cancel_generation("cancel-image"))
-
-        observer = client(ready, stream_handler=cancel_on_text)
-        try:
+        with cancel_stream(c, root, "cancel-image") as observer:
             observer.answer(
                 root.name,
                 root.revision,
@@ -208,11 +251,6 @@ def main():
                 96,
                 grammar_state=states["long"],
             )
-        except CowClientError:
-            assert cancelled and not c.operation("cancel-image").durable
-            assert c.head(root.name) == root
-        else:
-            raise AssertionError("Cancelled image stream published")
         warm = c.fork(base.name, base.tip, "warm", "fork-warm")
         expected = append(c, warm, "warm-image", second)
         warm_row = frontier(d / "store", expected.receipt.snapshot)

@@ -50,7 +50,7 @@ class _Image:
 class PCCWorker:
     model_runner: Any  # Provided by the vLLM worker extension interface.
 
-    def pcc_open(self, execution_profile="reference"):
+    def pcc_open(self, execution_profile="reference", two_frame_video=False):
         runner = self.model_runner
         if hasattr(self, "_pcc_images") or runner.req_states.req_id_to_index:
             raise RuntimeError("PCC requires an idle, dedicated engine")
@@ -87,6 +87,7 @@ class PCCWorker:
             hash_size,
         )
         self._pcc_manager = self._pcc_scheduler.kv_cache_manager
+        self._pcc_video = two_frame_video
         self._turn = NativeTurn(self)
         self._pcc_views = CacheViews(runner).views
         self._pcc_images: dict[str, _Image] = {}
@@ -399,4 +400,9 @@ class PCCWorker:
             or config.multimodal_config.language_model_only
         ):
             raise ValueError("Image input requires an image-enabled PCC worker")
-        return [image_feature(prefix, image, config.hf_config) for image in images]
+        return [
+            image_feature(
+                prefix, image, config.hf_config, two_frame_video=self._pcc_video
+            )
+            for image in images
+        ]
