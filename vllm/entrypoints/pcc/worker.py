@@ -161,6 +161,37 @@ class PCCWorker:
             "reference_expert_graphs_at_open": self._pcc_decode_graphs,
         }
 
+    def pcc_page_ownership(self, handles):
+        """Measure live physical KV ranges belonging to the requested snapshots."""
+        from collections import Counter
+
+        ranges = []
+        for handle in handles:
+            image = self._pcc_images[handle]
+            owned = set()
+            for idx, blocks in page_rows(self._pcc_views, image.tables).items():
+                tensor = self._pcc_views.tensors[idx].tensor
+                for block in blocks:
+                    page = tensor[block]
+                    owned.add((page.data_ptr(), page.nbytes))
+            ranges.append(owned)
+        owners = Counter(page for group in ranges for page in group)
+        by_count: Counter[int] = Counter()
+        for (_, size), count in owners.items():
+            by_count[count] += size
+        return {
+            "snapshot_bytes": [sum(size for _, size in group) for group in ranges],
+            "exclusive_bytes": [
+                sum(size for address, size in group if owners[address, size] == 1)
+                for group in ranges
+            ],
+            "bytes_by_owner_count": {
+                str(count): size for count, size in by_count.items()
+            },
+            "physical_bytes": sum(by_count.values()),
+            "physical_ranges": len(owners),
+        }
+
     def pcc_drop(self, handles):
         for handle in handles:
             image = self._pcc_images.pop(handle, None)

@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import signal
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from context_time_travel.coordinator import ContextCoordinator
@@ -25,8 +25,7 @@ from vllm.entrypoints.pcc.backend import PCCBackend
 from vllm.entrypoints.pcc.model import PCCBranchingModel
 
 
-def main():
-    cli_env_setup()
+def server_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--store", type=Path, required=True)
@@ -44,19 +43,11 @@ def main():
     parser.add_argument("--kv-cache-dtype", choices=("auto", "nvfp4"))
     parser.add_argument("--indexer-kv-dtype", choices=("auto", "fp8"))
     parser.add_argument("--trust-remote-code", action="store_true")
-    args = parser.parse_args()
-    key = os.environ.get("PCC_API_KEY")
-    if not key:
-        parser.error("Set PCC_API_KEY for authenticated text access")
-    if args.grammar_store is not None:
-        from importlib.metadata import version
+    return parser
 
-        from context_time_travel.grammar_first import LLGUIDANCE_VERSION
 
-        if version("llguidance") != LLGUIDANCE_VERSION:
-            parser.error(f"--grammar-store requires llguidance=={LLGUIDANCE_VERSION}")
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
-
+@contextmanager
+def open_server(args, key):
     profile = {}
 
     def load(gpu):
@@ -147,6 +138,26 @@ def main():
         )
         server.daemon_threads = False
         stack.callback(server.server_close)
+        yield server, identity, first
+
+
+def main():
+    cli_env_setup()
+    parser = server_parser()
+    args = parser.parse_args()
+    key = os.environ.get("PCC_API_KEY")
+    if not key:
+        parser.error("Set PCC_API_KEY for authenticated text access")
+    if args.grammar_store is not None:
+        from importlib.metadata import version
+
+        from context_time_travel.grammar_first import LLGUIDANCE_VERSION
+
+        if version("llguidance") != LLGUIDANCE_VERSION:
+            parser.error(f"--grammar-store requires llguidance=={LLGUIDANCE_VERSION}")
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+
+    with open_server(args, key) as (server, identity, _):
         print(
             json.dumps(dict(event="ready", address=server.server_address, **identity)),
             flush=True,
