@@ -396,6 +396,11 @@ mean signed difference from the row still left 0.45322 RMS. At 67 tokens,
 227,840 entries exceeded 0.05 and all five top IDs agreed as a set.
 These counts use the stored FP32 rows after verifying both SHA-256 digests.
 
+| Prefix tokens | Absolute error above 0.05 | Above 1.0 | Above 2.0 |
+| ---: | ---: | ---: | ---: |
+| 67 | 227,840 | 12,364 | 69 |
+| 2,055 | 228,163 | 11,797 | 108 |
+
 The effect on token probabilities varied by prompt. Applying softmax in
 FP64 to those same rows at 2,055 tokens gave ID 400 a probability of
 99.99763% in compiled vLLM and 99.99859% in Torch. The largest absolute
