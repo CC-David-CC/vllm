@@ -1,10 +1,11 @@
 # 06 Native Qwen4 MTP
 
-In progress. Public greedy text passed at depths zero through three with
-both official checkpoints. The authenticated PCC service at `8296a264d`
-passed cancellation, fork and cold continuation at depths one through three. Direct PCC
-turns also passed interruption inside a verification window for both
-prompt lengths and precisions.
+Both official checkpoints passed native MTP text qualification on `llm-60`
+at depths zero through three. The public vLLM scheduler and the authenticated
+PCC service reproduced the depth-zero tokens and full logits. Fresh
+processes resumed interrupted turns, rejected drafts, constrained-token
+histories and divergent branches on either side of a page boundary.
+The reference service uses one synchronous sequence on a single GPU.
 
 ## Official checkpoint configuration
 
@@ -263,5 +264,43 @@ bash matrix.sh http-bf16-3 turn-fp8-3 turn-bf16-3 http-fp8-3 \
     http-fp8-1 http-bf16-1 http-fp8-2 http-bf16-2
 ```
 
-Constrained token selection at positive depth and divergent forks across
-an attention page are in progress. Check-in 07 covers serving speed.
+### Constrained generation and page boundaries
+
+With depth three configured, the llguidance 1.9.1 constrained-token path
+selected one legal target token per forward. It proposed zero drafts.
+Both precisions stopped on the seven-token depth-zero answer. Cancelling
+another stream preserved its branch. Each fresh server resumed after two
+tokens and consumed exactly five new positions. The final controller and
+248,320 logits matched uninterrupted generation. Removing the numerical
+checkpoint required explicit reconstruction with the saved parser. Each
+reconstruction consumed 30 positions and reproduced the original payload.
+
+Two independent futures started from a 2,173-token root. One stopped at
+position 2,176, the other at 2,177. After seven capture-side cache evictions,
+a cold worker reopened the branches in reverse order. Both full rows at
+the saved positions and both terminal rows at 2,181 matched the forced-token
+depth-zero replay. The five-token left continuation verified 17 target
+positions, and the four-token right continuation verified four, in both
+precisions. All nine committed positions were new. The original root
+remained exact. Releasing the snapshots returned all 618 BF16 or 1,129
+FP8 free pages.
+
+On the same GPU, the final MTP-off HTTP regression reopened the saved head
+and reproduced the original eight tokens and terminal row for both
+checkpoints with eight forwards. The cold path exported two full rows,
+including the restored frontier. The release keeps depth four disabled.
+Serving throughput is measured in check-in 07.
+
+Run the grammar cases in the service directory above. The page and depth-zero
+cases ran under `vllm-mtp-service-boundaries.MsHfSY` in the same work
+directory. The latter used the same engine and PCC commits with the boundary
+probe from vLLM `3726d05ec`. Both source audits covered 3,852 vLLM blobs
+and 451 PCC blobs.
+
+```bash
+bash matrix.sh grammar-fp8-3 grammar-bf16-3
+# In the page-boundary work directory
+bash boundary-06.sh
+```
+
+[Service, grammar and page receipts](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-mtp-service-20261205.json)
