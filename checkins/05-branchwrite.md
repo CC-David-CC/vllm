@@ -3,8 +3,8 @@
 Partial. Both reference profiles passed authenticated greedy text, grammar
 selection, cancellation, fork and fresh-server continuation. The FP8 profile
 also completed the BranchWrite coding CLI workflow with two verified repairs.
-Still-image tests have reached the vLLM worker. Authenticated image and
-video requests remain open. Commit `a415ce2e0` introduced the connection to
+Both checkpoints also passed the authenticated still-image workflow below.
+Video qualification is in progress. Commit `a415ce2e0` introduced the connection to
 PCC's HTTP coordinator, text renderer, workspace and disk-backed store.
 
 ## Authenticated text
@@ -304,10 +304,59 @@ The new files held 159,445,528 bytes for FP8 and 161,882,592 for BF16.
 `vllm-bound-image-profile.37Ol2Z/bound.sh` and the two
 `incompatible.json` receipts record both cases.
 
+## Authenticated still-image recovery
+
+Engine `a6a073f16` and PCC `f9d81dc` use the existing PCC image encoder,
+content-addressed embeddings and immutable input history. The optional
+`--vision-config` service profile passes the retained embedding and grid
+to vLLM. On an existing branch, incremental prefill ends at the last new
+image's closing delimiter. Each following text token uses direct decode.
+This boundary can be recovered from canonical history after all numerical
+checkpoints are lost.
+
+BranchWrite uploaded two distinct 256 × 256 PNGs. Its 103-position root
+matched all 248,320 independent Torch logits for each precision. From
+that root it streamed two grammar-constrained answers. An interrupted
+stream left the source head intact. From the 105-position branch it
+appended a second image. A new server reopened that branch and repeated
+the append in 84 new forwards, with zero prefix forwards. The accepted
+tokens, canonical history and complete 189-position logit row matched
+the warm result. The original root and sibling retained their rows.
+Changing the second image while keeping the output tokens fixed changed
+the terminal logits in both precisions.
+
+Each profile then attempted strict restore in a copy of the store
+with the numerical manifests and state files removed.
+Strict restore refused the missing numerical payload without a forward.
+Explicit reconstruction consumed 103 positions for the root and 189 for
+the descendant. It reproduced each original numerical payload SHA-256,
+full logits and controller.
+
+| Precision | Root state bytes | Two-image state bytes | Two-image full logit SHA-256 |
+| --- | ---: | ---: | --- |
+| FP8 | 136,806,088 | 136,806,776 | `1acbea8514669ac3b97eeca79723fa0e6e5452185bf81892fe4cd3d9b09f0164` |
+| BF16 | 138,894,992 | 138,895,688 | `2468abade846c94ec1f00ab3dc98a8d43f97b98fa01c1c74499a2cd4ecca5244` |
+
+The state sizes exclude PCC's separate 993,280-byte full logit row.
+The GPU run directory is `vllm-image-branchwrite-release.wvOTVW` under
+the check-in 04 work directory. Its `qualify.sh` runs both precisions.
+Each precision's `result.json` records the image-sensitive control and
+the recovered frontier hash. Its `cpu.sh` passed 44 tests and 42 subtests
+covering checkpoint I/O, reference arithmetic, selection, and PCC media
+bindings and schedules. PCC's G0 suite passed 58 cases.
+
+Run the following in the check-in 02 environment on `llm-60` with the
+pinned PCC server and BranchWrite client on `PYTHONPATH`. The frozen oracle
+is the independent short-image row from the preceding section.
+
+```bash
+.venv/bin/python tools/pcc/branchwrite_image_probe.py "$trial" \
+    --model "$checkpoint" --vision-config "$encoder_config" --oracle "$comparison_json"
+```
+
 ## Open scope
 
 The two-candidate coding workflow has been exercised on FP8. The BF16
 result covers constrained text through the authenticated client.
-The authenticated vLLM service currently advertises text input. Image
-upload, a new image on a restored branch, and video need end-to-end
-BranchWrite evidence.
+The still-image runs used greedy constrained text and the pinned PCC
+projector. Video requires its own input, numerical and restart evidence.
