@@ -354,6 +354,21 @@ count. The receipt includes both worker PIDs, the log digests and the
 commands to repeat the checks on `llm-60`.
 [History, worker logs and altered-pilot results](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-long-history-and-prefix-work-20261205.json)
 
+After the GPU restart, a separate process read the 130,443,224-byte pilot
+payload from the ext4 NVMe filesystem with Linux `O_DIRECT`. The complete
+payload and its 993,280-byte FP32 frontier reproduced both SHA-256 digests.
+Linux charged 130,445,312 bytes of storage reads to the process. A second
+read with `dd iflag=direct` reproduced the digests. These measurements
+cover independent reads of the published file after the GPU restore.
+
+The four-agent driver also records the first visible four-digit code
+for each question. On the original output IDs these were 6839 for Orchard,
+7413 for Cape, 2951 for Basin and 5027 for Copper. A wrong first answer
+followed by the expected code failed the check, as did an answer confined
+to reasoning. The receipt includes the original output hashes and the
+commands for both sets of checks.
+[Direct reads, agent answers and controls](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-direct-checkpoint-and-agent-answers-20261205.json)
+
 ## Prefill timing through position 524,288
 
 Both engines ran on `llm-60` with the official FP8 weights, the E4M3

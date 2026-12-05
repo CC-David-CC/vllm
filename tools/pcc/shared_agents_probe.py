@@ -23,6 +23,11 @@ from vllm.entrypoints.pcc.worker import PCCWorker
 CODES = {"Orchard": "6839", "Cape": "7413", "Basin": "2951", "Copper": "5027"}
 
 
+def first_visible_code(text):
+    match = re.search(r"\b[0-9]{4}\b", text)
+    return match[0] if match else None
+
+
 def run(args, server, key, model):
     url = f"http://127.0.0.1:{server.server_address[1]}"
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
@@ -109,15 +114,15 @@ def run(args, server, key, model):
         counters = complete["answer"]["counter_deltas"]
         assert counters["forward_tokens"] == len(suffix) + len(tokens)
         fields = answer_fields(tokenizer, tokens)
+        code = first_visible_code(fields["visible_answer"])
         return dict(
             branch=label,
             snapshot=sid,
             suffix=suffix,
             tokens=tokens,
             **fields,
-            retrieved=bool(
-                re.search(rf"(?<!\d){CODES[label]}(?!\d)", fields["visible_answer"])
-            ),
+            first_visible_code=code,
+            retrieved=code == CODES[label],
             start=started,
             end=end,
             ttft_ms=(times[0] - started) * 1000,
