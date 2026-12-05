@@ -82,6 +82,45 @@ scheduled Torch row begins `547671aca3a3`, and single-batch Torch
 begins `afa827947fa4`. The cache state and model output on the
 million-position fixture still require qualification.
 
+## Million-position allocation
+
+Fresh MTP-off workers opened the official FP8 model with native capacity
+1,048,576, an E4M3 indexer and a maximum prefill batch of 4,096. They read
+the canonical prompt digest and reported the allocator's actual group
+geometry with zero model forwards.
+
+| Attention cache | Available pool blocks | Blocks for one full request | Estimated checkpoint slabs (GiB) | GPU pool (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| BF16 | 1,237 | 969 | 20.42 | 26.09 |
+| NVFP4 | 2,183 | 505 | 6.04 | 26.12 |
+
+Both profiles had sufficient cache blocks for one request. The estimate
+covers native slabs. Attention scratch space, serialization and retrieval
+are separate measurements. In `vllm-qualified-long-agents.4MVj1y` on
+`llm-60`, `tools/pcc/long_context_probe.py capacity` generated both
+`capacity-*/capacity.json` receipts. The working sources were vLLM
+`5484dc1c8` and PCC `1d76b11c8`.
+
+## Native attention control
+
+A separate experiment at `7eac3e9e4` kept the reference projections,
+text rotation, indexer selection and expert arithmetic. It ran vLLM's
+native sparse attention using BF16 KV and its native CAKE attention
+using NVFP4 KV. All six prefill comparisons exceeded the frozen
+full-logit limits.
+
+| Prompt tokens | BF16 KV max / RMS | NVFP4 KV max / RMS |
+| ---: | ---: | ---: |
+| 67 | 1.875 / 0.362383 | 2.652344 / 0.490891 |
+| 2,055 | 2.40625 / 0.335748 | 2.671875 / 0.560820 |
+| 4,099 | 3.160156 / 0.495835 | 3.359375 / 0.663766 |
+
+The first launch stopped during IPC initialization. Repeating with a
+short Unix socket path started all six workers. In
+`vllm-native-qsa-reference.1FJ2s1`, `bash retry-sparse.sh` recorded
+the captures and `reference/comparison.json` for each case. The
+million-token run using these kernels remains unqualified.
+
 ## Full-length and four-client fixtures
 
 The retrieval driver reads the original Strata prompt of 1,048,064
