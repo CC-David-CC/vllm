@@ -20,11 +20,13 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
 
 from ..common.qsa_indexer import QSAIndexerMetadata
+from .host_staged_embedding import Qwen4ExpPLEHostStagedEmbedding
 from .hyperconnection import BlockOutput, GatedResidual, GatedSharedMoEOutput
 from .model import Qwen4ExpDecoderLayer, Qwen4ExpSparseMoeBlock
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention, Qwen4ExpQSANvidiaMetadata
 from .reference_experts import ExpertLinear, routed_experts
+from .reference_mtp import VerificationGDN, VerificationPLE
 
 
 def _capture_row(row, compute, pool, stream):
@@ -133,11 +135,28 @@ class ReferenceMoE(Qwen4ExpSparseMoeBlock):
         self.config_norm_topk = vllm_config.model_config.hf_text_config.norm_topk_prob
 
 
-def _state(pool, slot, has_initial):
-    state = pool.index_select(0, slot)
+def _conv_history(pool, slot, width, has_initial, metadata):
+    if isinstance(metadata, (VerificationGDN, VerificationPLE)):
+        if metadata.window_offset is not None:
+            indices = torch.arange(width, device=slot.device) + metadata.window_offset
+            return pool.index_select(0, slot).index_select(-1, indices)
+        start = metadata.row - 1
+    else:
+        start = 0
+    state = pool[..., start : start + width].index_select(0, slot)
     if has_initial is not None:
         state = torch.where(has_initial.reshape(1, 1, 1), state, 0)
     return state
+
+
+def _save_conv_history(pool, slot, history, metadata):
+    width = history.size(-1)
+    if isinstance(metadata, (VerificationGDN, VerificationPLE)) and metadata.row:
+        # Earlier candidates must stay available if the next draft is rejected.
+        end = width + metadata.row
+        pool[..., end - 1 : end].index_copy_(0, slot, history[..., -1:])
+    else:
+        pool[..., :width].index_copy_(0, slot, history)
 
 
 def _chunk_gdn(query, key, value, decay, beta, state):
@@ -211,8 +230,16 @@ class ReferenceGDN(QwenGatedDeltaNetAttention):
         conv_pool, recurrent_pool = self.kv_cache
         if not is_conv_state_dim_first():
             conv_pool = conv_pool.transpose(-1, -2)
-        history = _state(conv_pool, slot, meta.has_initial_state)
-        state = recurrent_pool.index_select(0, slot)[0].float()
+        conv_slot = meta.conv_slot if isinstance(meta, VerificationGDN) else slot
+        read_slot = meta.read_slot if isinstance(meta, VerificationGDN) else slot
+        history = _conv_history(
+            conv_pool,
+            conv_slot,
+            self.conv_kernel_size - 1,
+            meta.has_initial_state,
+            meta,
+        )
+        state = recurrent_pool.index_select(0, read_slot)[0].float()
         if meta.has_initial_state is not None:
             state = torch.where(meta.has_initial_state[:1], state, 0)
         mixed_weight, z_weight = self.in_proj_qkvz.weight.split(
@@ -230,7 +257,9 @@ class ReferenceGDN(QwenGatedDeltaNetAttention):
         conv = F.conv1d(
             buffered, self.conv1d.weight, self.conv1d.bias, groups=mixed.shape[1]
         )
-        conv_pool.index_copy_(0, slot, buffered[:, :, -history.shape[-1] :])
+        _save_conv_history(
+            conv_pool, conv_slot, buffered[:, :, -history.shape[-1] :], meta
+        )
         query, key, value = (
             F.silu(conv[:, :, -count:])
             .transpose(1, 2)[0]
@@ -281,9 +310,15 @@ class ReferencePLE(Qwen4ExpPLELayer):
             )
         meta = metadata[self.prefix]
         assert isinstance(meta, PleShortConvAttentionMetadata)
-        embeddings = self.ple_embedding(
-            hidden_states, input_ids.reshape(-1), query_start_loc, ngram_context
-        )
+        staged = self.ple_embedding.ngram_embedding
+        if isinstance(meta, VerificationPLE) and isinstance(
+            staged, Qwen4ExpPLEHostStagedEmbedding
+        ):
+            embeddings = staged.staged_rows(meta.row + 1)[meta.row :]
+        else:
+            embeddings = self.ple_embedding(
+                hidden_states, input_ids.reshape(-1), query_start_loc, ngram_context
+            )
         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
         key_weight, value_weight = self.kv_proj.weight.split(self.kv_proj.output_sizes)
         value = F.linear(embeddings, value_weight)
@@ -299,15 +334,17 @@ class ReferencePLE(Qwen4ExpPLELayer):
             pool = pool.transpose(-1, -2)
         assert meta.state_indices_tensor is not None
         slot = meta.state_indices_tensor.reshape(-1)[:1].long()
-        history = _state(
+        history = _conv_history(
             pool,
             slot,
+            self.conv_state_len,
             meta.has_initial_states_p
             if meta.num_prefills
             else meta.has_initial_states_d,
+            meta,
         )
         buffered = torch.cat((history, x), -1)
-        pool.index_copy_(0, slot, buffered[:, :, -self.conv_state_len :])
+        _save_conv_history(pool, slot, buffered[:, :, -self.conv_state_len :], meta)
         filtered = F.conv1d(
             buffered,
             self.conv1d.weight,
@@ -510,13 +547,12 @@ class ReferenceDecoderLayer(Qwen4ExpDecoderLayer):
                 "Qwen4 reference arithmetic requires one eager sequence on a single GPU"
             )
         if (
-            config.speculative_config
-            or config.lora_config
+            config.lora_config
             or config.cache_config.enable_prefix_caching
             or config.cache_config.enable_extensible_kv_cache
         ):
             raise ValueError(
-                "Qwen4 reference arithmetic requires base weights, MTP off "
+                "Qwen4 reference arithmetic requires base weights "
                 "and prefix caching off"
             )
         if (
@@ -529,6 +565,20 @@ class ReferenceDecoderLayer(Qwen4ExpDecoderLayer):
                 "and highest FP32 matmul precision"
             )
         mm_config = config.model_config.multimodal_config
+        spec = config.speculative_config
+        if spec is not None and spec.num_speculative_tokens > 3:
+            raise ValueError(
+                "Qwen4 reference MTP supports draft depths one through three"
+            )
+        if spec is not None and (
+            spec.method != "mtp"
+            or config.scheduler_config.async_scheduling
+            or (mm_config is not None and not mm_config.language_model_only)
+        ):
+            raise ValueError(
+                "Qwen4 reference MTP requires text-only native MTP "
+                "with synchronous scheduling"
+            )
         if mm_config is not None and not mm_config.language_model_only:
             text = config.model_config.hf_text_config
             if not text.rope_parameters.get("mrope_interleaved"):

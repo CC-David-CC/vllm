@@ -87,7 +87,7 @@ def compare(directory):
         )
 
 
-def public_generation(engine, directory, prefix, prompt=None):
+def public_generation(engine, directory, prefix, prompt=None, *, mtp_depth=0):
     from vllm import SamplingParams
 
     with safe_open(str(directory / "state.safetensors"), framework="pt") as saved:
@@ -138,12 +138,26 @@ def public_generation(engine, directory, prefix, prompt=None):
         row_hashes.append(digest(measured))
     if list(output.token_ids) != expected_tokens:
         raise ValueError("Public greedy tokens differ from the isolated worker")
+    spec = {}
+    if mtp_depth:
+        metrics = {
+            m.name: getattr(m, "value", getattr(m, "values", None))
+            for m in engine.get_metrics()
+            if m.name.startswith("vllm:spec_decode_")
+        }
+        proposed = metrics["vllm:spec_decode_num_draft_tokens"]
+        verified = metrics["vllm:spec_decode_num_verified_tokens"]
+        accepted = metrics["vllm:spec_decode_num_accepted_tokens"]
+        if not 0 <= accepted <= verified <= proposed or not verified:
+            raise ValueError("Native MTP did not verify a draft window")
+        spec = {"mtp_depth": mtp_depth, "mtp_metrics": metrics}
     write_json(
         directory / "public.json",
         {
             "prefix_length": len(prefix),
             "token_ids": list(output.token_ids),
             "row_sha256": row_hashes,
+            **spec,
         },
     )
 
@@ -152,6 +166,7 @@ def make_engine(args, length, *, with_image=False):
     from vllm import LLM
 
     engine_capacity = max(length + 16, 256)
+    mtp_depth = getattr(args, "mtp_depth", 0)
     return LLM(
         model=str(args.model.resolve()),
         trust_remote_code=True,
@@ -164,6 +179,18 @@ def make_engine(args, length, *, with_image=False):
         max_model_len=engine_capacity,
         max_num_seqs=1,
         max_num_batched_tokens=engine_capacity,
+        **(
+            {
+                "speculative_config": {
+                    "method": "mtp",
+                    "num_speculative_tokens": mtp_depth,
+                },
+                "async_scheduling": False,
+                "disable_log_stats": False,
+            }
+            if mtp_depth
+            else {}
+        ),
         **(
             {"max_logprobs": -1, "logprobs_mode": "raw_logits"}
             if args.mode in ("public", "cow-oracle", "nested-oracle")
@@ -264,7 +291,7 @@ def run(args):
                     )
                 },
             )
-        public_generation(engine, directory, prefix, prompt)
+        public_generation(engine, directory, prefix, prompt, mtp_depth=args.mtp_depth)
         return
     (result,) = engine.collective_rpc(
         "pcc_checkpoint_probe",
@@ -325,6 +352,9 @@ def main():
     source.add_argument("--image-fixture", type=Path)
     for name in ("capture", "public"):
         commands.choices[name].add_argument("--embedding", type=Path)
+    commands.choices["public"].add_argument(
+        "--mtp-depth", type=int, choices=range(5), default=0
+    )
     for name in ("cow", "cow-oracle", "nested-oracle"):
         commands.choices[name].add_argument("--tokens", type=int, required=True)
     commands.add_parser("check").add_argument("directory", type=Path)

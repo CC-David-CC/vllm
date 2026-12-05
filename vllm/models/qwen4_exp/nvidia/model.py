@@ -864,7 +864,17 @@ class Qwen4ExpForCausalLM(
         self.quant_config = vllm_config.quant_config
         self.config = config
         self.scheduler_config = vllm_config.scheduler_config
-        self.model = Qwen4ExpModel(
+        model_cls = Qwen4ExpModel
+        self.reference_mtp = (
+            vllm_config.speculative_config is not None
+            and isinstance(vllm_config.additional_config, dict)
+            and vllm_config.additional_config.get("qwen4_reference_arithmetic", False)
+        )
+        if self.reference_mtp:
+            from .reference_mtp import ReferenceMTPModel
+
+            model_cls = ReferenceMTPModel
+        self.model = model_cls(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
         self.lm_head: ParallelLMHead | PPMissingLayer
@@ -1048,6 +1058,13 @@ class Qwen4ExpForCausalLM(
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if self.reference_mtp and hidden_states.size(0) > 1:
+            return torch.cat(
+                [
+                    self.logits_processor(self.lm_head, row)
+                    for row in hidden_states.split(1)
+                ]
+            )
         return self.logits_processor(self.lm_head, hidden_states)
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
