@@ -1,11 +1,10 @@
 # 05 BranchWrite
 
-Partial. Both reference profiles passed authenticated greedy text, grammar
-selection, cancellation, fork and fresh-server continuation. The FP8 profile
-also completed the BranchWrite coding CLI workflow with two verified repairs.
-Both checkpoints also passed the authenticated still-image workflow below.
-Video qualification is in progress. Commit `a415ce2e0` introduced the connection to
-PCC's HTTP coordinator, text renderer, workspace and disk-backed store.
+Both official reference profiles passed the authenticated BranchWrite checks
+for text, still images and bounded two-frame video, including streaming,
+cancellation, fork, save and fresh-server resume. FP8 also completed the
+coding CLI workflow with two verified repairs. Commit `a415ce2e0` introduced
+the connection to PCC's HTTP coordinator, text renderer and disk-backed store.
 
 ## Authenticated text
 
@@ -354,9 +353,56 @@ is the independent short-image row from the preceding section.
     --model "$checkpoint" --vision-config "$encoder_config" --oracle "$comparison_json"
 ```
 
-## Open scope
+## Bounded video through BranchWrite
+
+Engine `861e03bc9` uses PCC's existing two-frame CFR MP4 protocol. Start
+the service with `--two-frame-video --vision-config "$encoder_config"`.
+The pinned CPU projector consumes both frames in one temporal patch.
+vLLM receives the original video token IDs and a native `video_grid_thw`
+feature. Its embedding mask covers the pad cells between the two vision
+delimiters. The timestamp and delimiters keep their text embeddings.
+
+The fixture is a 256 × 256 MP4 with two frames at 2 fps. Its 64 retained
+rows match the previously checked temporal projector payload byte for
+byte. That projector's 131,072 FP32 values had 0.004742 maximum difference
+and 0.000455 RMS against the independent temporal encoder. The language
+comparison feeds the same retained rows into both engines. It uses the
+full 248,320 logits and the frozen 0.05 maximum and 0.005 RMS limits.
+
+BranchWrite `1aaa28e96` has a typed context API. The harness uploads
+the binary clip to the authenticated PCC video endpoint, checks the
+receipt and uses `CowClient.load_context` to bind the returned video ID
+to a branch. A forged upload digest was refused. Two forks streamed
+different constrained text. Cancelling a third stream preserved its
+source head. A fresh server then continued the original root.
+
+For each precision, all 248,320 logits at the 108-position video root
+matched independent Torch byte for byte. All three position axes matched
+Transformers at the root and at the 128-position terminal boundary.
+Each fresh server performed 20 new forwards with zero prefix work and
+reproduced the warm sequence and terminal row. In a separate store,
+strict restore rejected missing files and same-length, one-byte corruptions
+at both boundaries before running a forward. Explicit reconstruction
+reproduced the original numerical payloads in 108 and 128 forwards.
+
+| Precision | Root max / RMS vs Torch | Terminal full logit SHA-256 |
+| --- | ---: | --- |
+| BF16 | 0 / 0 | `b76a43d1d3bad6e680b65664072953006d9fdf3c602211e37cc2da4eaf9e299b` |
+| FP8 | 0 / 0 | `a78a4c9cba3ae02256c90f1e03f0a55a05776a954d3cac8563979a68417f5e3c` |
+
+Run `qualify.sh` in `vllm-video-branchwrite.y8WwMB` on `llm-60` under
+the check-in 04 work directory. Use this command for one precision.
+
+```bash
+.venv/bin/python tools/pcc/branchwrite_video_probe.py "$trial" \
+    --model "$checkpoint" --vision-config "$encoder_config" \
+    --clip "$clip" --reference-embedding "$temporal_sve"
+```
+
+## Tested scope
 
 The two-candidate coding workflow has been exercised on FP8. The BF16
 result covers constrained text through the authenticated client.
-The still-image runs used greedy constrained text and the pinned PCC
-projector. Video requires its own input, numerical and restart evidence.
+The media runs use the pinned PCC projector and greedy constrained text.
+The video upload used the PCC HTTP endpoint. The pinned BranchWrite client
+has a convenience upload method for still images.
