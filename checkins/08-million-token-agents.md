@@ -7,7 +7,9 @@ zero prefix replay.
 
 Independent Torch matched the 3,584-token retrieval prefill. On that
 pilot the grouped vLLM profile exceeded the full-logit limits on the
-first cached decode step and all 39 subsequent measured steps.
+first cached decode step and all 39 subsequent measured steps. A separate
+dense-attention profile with Torch's GDN reduction order matched every
+logit at all 41 measured positions and after a fresh-process restore.
 
 ## Full-length disk recovery
 
@@ -340,6 +342,26 @@ error, and dense had 3.453125 maximum and 0.581599 RMS. All 40 comparisons
 used matching token histories. The million-position run above verifies
 retrieval and restart under its recorded grouped profile.
 [All 41 full-row comparisons and commands](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-cached-retrieval-step-41-20261205.json)
+
+The same two attention paths were also tested with the explicit sum
+reduction in the GDN recurrent decode step. The table compares the
+3,584-token prefill and 40 successive one-token forwards against Torch.
+Each engine consumed the same history. Each row contains 248,320 logits.
+
+| Attention | GDN reduction | Byte-exact rows | First cached step over limits | Final maximum / RMS error |
+| --- | --- | ---: | ---: | ---: |
+| Dense | Batched matmul | 1/41 | 1 | 1.78125 / 0.27869 |
+| Grouped | Batched matmul | 1/41 | 1 | 2.31250 / 0.28647 |
+| Grouped | Explicit sum | 6/41 | 6 | 1.36328 / 0.22957 |
+| Dense | Explicit sum | 41/41 | None | 0 / 0 |
+
+The fixed-token control reproduced every row from the original grouped
+run. All three new runs also chose the 40 fixed IDs when scored over the
+eligible vocabulary. At position 3,624, two fresh workers reopened the
+grouped/sum and dense/sum checkpoints with zero prefix forwards. Each
+reproduced its original full row. The dense/sum row also matched Torch.
+The receipt records the separate profile and payload hashes for each.
+[Compared tensors, restore receipts and commands](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-cached-gdn-sum-20261205.json)
 
 On `llm-60`, `vllm-balanced-million.Dpd56p/run.sh` records the matched
 numerical and pilot commands. The full 1,048,576-position retrieval and
