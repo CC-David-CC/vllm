@@ -110,6 +110,42 @@ training and optimizer restart reproduced both held-out losses and every
 published factor and moment.
 [Fixture substitution and repeated training controls](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-lora-pinned-heldout-fixture-20261205.json)
 
+## Output-head warmup
+
+Enabling only the BF16 LoRA output head exposed a startup failure after
+all 33 shards loaded. vLLM registered the adapter target as `lm_head`
+and installed its wrapper at `language_model.logits_processor`. Warmup
+walked the physical module names, missed the registered target and
+created an empty set of factors. The engine failed before the first
+request. Commit `f242578c1` makes warmup use the registered names and
+declares Qwen4's output head as a supported target.
+
+On the staged reference runtime at `431bbf613`, worker 1845606 exposed
+one rank-eight BF16 output head and zero selected adapters. Its public
+generation API reproduced all 248,320 independent base logits on each
+held-out prompt and selected IDs 264 and 1441. Both the manager test and
+a public generation test on a small Llama reproduced the original failure.
+All 47 LoRA manager tests passed with the fix. On `llm-60`,
+`vllm-bf16-fixed-head-check.EQNuBl/retry.sh` runs the official-model
+control and `qualify-final.sh` runs the before/after regression tests.
+[Source revisions, test commands, wrapper shapes and raw row digests](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-bf16-head-lora-warmup-20261205.json)
+
+## Independent continuation for the selected candidate
+
+Independent Torch evaluated the first 14-token held-out prompt and eight
+subsequent one-token steps using the trained CPU output-head factors.
+With eligible IDs 123 and 400, the first three choices were 123, 400,
+400. The next five were all 400. A fresh Torch process consumed the
+14-token prefix once, applied all eight cached steps, and reproduced
+every BF16 hidden state and all nine complete adapted logit rows. The
+17-token interruption and the five following rows now have independently
+recorded expected values for the vLLM recovery test.
+
+On `llm-60`, `torch-bf16-head-continuation.bysgiK/run.sh` generates
+these predictions and `repeat.sh` checks the saved tensors against the
+single-pass cache schedule.
+[Candidate identity, token choices and nine independent vocabulary hashes](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-bf16-lora-continuation-oracle-20261205.json)
+
 ## Open adapter-serving gate
 
 The selected candidate requires owner approval for vLLM activation.
