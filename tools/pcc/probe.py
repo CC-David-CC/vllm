@@ -168,6 +168,9 @@ def make_engine(args, length, *, with_image=False):
     gdn_sum = getattr(args, "reference_gdn_sum", False)
     if gdn_sum and not args.reference_arithmetic:
         raise ValueError("Torch GDN reduction requires reference arithmetic")
+    grouped_qsa = getattr(args, "reference_grouped_qsa", False)
+    if grouped_qsa and not args.reference_arithmetic:
+        raise ValueError("Grouped reference attention requires reference arithmetic")
     engine_capacity = max(length + 16, 256)
     mtp_depth = getattr(args, "mtp_depth", 0)
     return LLM(
@@ -215,6 +218,7 @@ def make_engine(args, length, *, with_image=False):
         additional_config={
             "qwen4_reference_arithmetic": args.reference_arithmetic,
             **({"qwen4_reference_gdn_sum": True} if gdn_sum else {}),
+            **({"qwen4_reference_grouped_qsa": True} if grouped_qsa else {}),
         },
         moe_backend=args.moe_backend,
         gdn_prefill_backend=(
@@ -359,6 +363,7 @@ def main():
         command.add_argument("--hf-config", type=Path)
         command.add_argument("--reference-arithmetic", action="store_true")
         command.add_argument("--reference-gdn-sum", action="store_true")
+        command.add_argument("--reference-grouped-qsa", action="store_true")
         command.add_argument("--cuda-graphs", action="store_true")
         command.add_argument("--engram", choices=("gpu", "cpu", "disk"), required=True)
         command.add_argument("--cache-dtype", choices=("auto", "nvfp4"), default="auto")

@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
     dequantize_to_dtype,
 )
 from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
 
@@ -408,6 +409,9 @@ class ReferenceQSA(Qwen4ExpQSAAttention):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.use_fused_qsa_prepare = False
+        self.grouped_qsa = kwargs["vllm_config"].additional_config.get(
+            "qwen4_reference_grouped_qsa", False
+        )
         if self.impl.is_nvfp4:
             self.register_buffer(
                 "kv_unit_scale", torch.ones(1, dtype=torch.float32), persistent=False
@@ -469,6 +473,11 @@ class ReferenceQSA(Qwen4ExpQSAAttention):
         page_ids = main.block_table[0, offsets // pages.size(1)].long()
         valid = offsets <= pos[-1]
         page_ids = torch.where(valid, page_ids, 0)
+        if self.grouped_qsa:
+            output = self._grouped_page_attention(
+                query, pages, page_ids, offsets, valid, pos, selected
+            )
+            return F.linear((output * gate.sigmoid()).flatten(1), self.o_proj.weight)
         rows = pages[page_ids, offsets % pages.size(1)]
         rows = torch.where(valid[:, None, None], rows, 0)
         if self.impl.is_nvfp4:
@@ -479,9 +488,49 @@ class ReferenceQSA(Qwen4ExpQSAAttention):
         repeat = self.num_heads // self.num_kv_heads
         keys = keys.transpose(0, 1).repeat_interleave(repeat, 0)
         values = values.transpose(0, 1).repeat_interleave(repeat, 0)
+        output = self._page_attention(query, keys, values, offsets, pos, selected)
+        return F.linear((output * gate.sigmoid()).flatten(1), self.o_proj.weight)
+
+    def _grouped_page_attention(
+        self, query, pages, page_ids, offsets, valid, pos, selected
+    ):
+        end = offsets.numel()
+        repeat = self.num_heads // self.num_kv_heads
+        # One expanded physical KV head is shared by all of its query heads.
+        rows = query.new_empty((end, 2 * self.head_dim))
+        output = torch.empty_like(query)
+        slots = offsets % pages.size(1)
+        for head in range(self.num_kv_heads):
+            for start in range(0, end, 16384):
+                portion = slice(start, start + 16384)
+                block = pages[page_ids[portion], slots[portion], head]
+                block = torch.where(valid[portion, None], block, 0)
+                if self.impl.is_nvfp4:
+                    block = _expand_nvfp4_kv(
+                        block, self.head_dim, query.dtype, self.kv_unit_scale
+                    )
+                rows[portion].copy_(block)
+            keys, values = rows.split(self.head_dim, dim=-1)
+            heads = slice(head * repeat, (head + 1) * repeat)
+            output[:, heads] = self._page_attention(
+                query[:, heads],
+                keys.expand(repeat, -1, -1),
+                values.expand(repeat, -1, -1),
+                offsets,
+                pos,
+                selected,
+            )
+        return output
+
+    def _page_attention(self, query, keys, values, offsets, pos, selected):
+        end = offsets.numel()
+        size = query.size(0)
         group = self.indexer.compress_ratio
         # Bound the temporary dense attention scores for large prefill chunks.
         query_chunk = max(1, (1 << 27) // (end * self.num_heads))
+        if self.grouped_qsa:
+            # Small final GEMMs can change BF16 logits. Balance the bounded slices.
+            query_chunk = cdiv(size, cdiv(size, query_chunk))
         outputs = []
         for start in range(0, size, query_chunk):
             chunk = slice(start, start + query_chunk)
@@ -511,8 +560,7 @@ class ReferenceQSA(Qwen4ExpQSAAttention):
             scores = scores.masked_fill(~causal, torch.finfo(scores.dtype).min)
             probs = scores.softmax(-1, dtype=torch.float32).to(query.dtype)
             outputs.append((probs @ values).transpose(0, 1))
-        output = torch.cat(outputs, dim=0).contiguous() * gate.sigmoid()
-        return F.linear(output.flatten(1), self.o_proj.weight)
+        return torch.cat(outputs, dim=0).contiguous()
 
 
 class ReferenceDecoderLayer(Qwen4ExpDecoderLayer):

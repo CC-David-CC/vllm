@@ -75,6 +75,7 @@ class PCCBackend:
         indexer_kv_dtype: Literal["auto", "fp8"] | None = None,
         prefill_chunk: int | None = None,
         reference_gdn_sum: bool = False,
+        reference_grouped_qsa: bool = False,
         resident_cache_bytes: int = 4 * 1024**3,
     ):
         from context_time_travel.execution_receipt import (
@@ -96,6 +97,10 @@ class PCCBackend:
         reference = execution_profile == "reference"
         if reference_gdn_sum and not reference:
             raise ValueError("Torch GDN reduction requires the reference profile")
+        if reference_grouped_qsa and not reference:
+            raise ValueError(
+                "Grouped reference attention requires reference arithmetic"
+            )
         if (
             type(mtp_depth) is not int
             or mtp_depth not in range(4)
@@ -169,6 +174,11 @@ class PCCBackend:
             additional_config={
                 "qwen4_reference_arithmetic": reference,
                 **({"qwen4_reference_gdn_sum": True} if reference_gdn_sum else {}),
+                **(
+                    {"qwen4_reference_grouped_qsa": True}
+                    if reference_grouped_qsa
+                    else {}
+                ),
             },
             worker_extension_cls=f"{PCCWorker.__module__}.{PCCWorker.__qualname__}",
         )
