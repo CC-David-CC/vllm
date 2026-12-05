@@ -17,6 +17,7 @@ from probe import write_json
 
 from vllm.entrypoints.pcc.backend import PCCBackend
 from vllm.entrypoints.pcc.model import PCCBranchingModel
+from vllm.entrypoints.pcc.worker import PCCWorker
 
 FULL_CAPACITY = 1_048_576
 FULL_PREFIX_SHA256 = "52d9418a536bcc1d54b96837f16fddd5534839fc31d84881a30846ef30026d28"
@@ -110,6 +111,16 @@ def run(args, backend, prefix, prefix_hash):
         chunk=args.prefill_chunk,
         kv_cache_dtype=args.kv_cache_dtype,
     )
+    allocation = backend._rpc(PCCWorker.pcc_cache_capacity)
+    assert allocation["capacity"] == args.capacity
+    receipt["kv_cache"] = allocation
+    if args.mode == "capacity":
+        receipt["gpu_mib"] = gpu_memory_mib()
+        receipt["forward_tokens"] = backend.work_counters()["forward_tokens"]
+        write_json(out / "capacity.json", receipt)
+        assert receipt["forward_tokens"] == 0
+        assert allocation["blocks_per_full_request"] <= allocation["free_blocks"]
+        return
     if args.mode == "capture":
         begin = time.monotonic()
         root, receipt["prefill_schedule"] = prefill(model, prefix, args.prefill_chunk)
@@ -163,7 +174,7 @@ def run(args, backend, prefix, prefix_hash):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("capture", "reopen"))
+    parser.add_argument("mode", choices=("capacity", "capture", "reopen"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--prefix-ids", type=Path, required=True)

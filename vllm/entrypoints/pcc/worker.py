@@ -147,6 +147,39 @@ class PCCWorker:
     def pcc_turn_drop(self):
         self._turn.drop()
 
+    def pcc_cache_capacity(self):
+        """Report what one full request needs from the initialized native page pool."""
+        runner = self.model_runner
+        config = runner.kv_cache_config
+        groups = []
+        for group, refs in zip(
+            config.kv_cache_groups, self._pcc_views.group_data_refs, strict=True
+        ):
+            blocks = group.max_allocated_blocks_per_request(runner.vllm_config)
+            bytes_per_block = sum(
+                self._pcc_views.tensors[i].tensor[0].nbytes
+                for i in {r.tensor_idx for r in refs}
+            )
+            groups.append(
+                dict(
+                    manager=group.manager_cls.__name__,
+                    block_size=group.block_size,
+                    blocks_at_capacity=blocks,
+                    bytes_per_block=bytes_per_block,
+                )
+            )
+        return dict(
+            capacity=runner.vllm_config.model_config.max_model_len,
+            groups=groups,
+            pool_blocks=config.num_blocks,
+            free_blocks=self._pcc_manager.block_pool.get_num_free_blocks(),
+            pool_bytes=sum(t.tensor.nbytes for t in self._pcc_views.tensors),
+            blocks_per_full_request=sum(g["blocks_at_capacity"] for g in groups),
+            estimated_image_bytes=sum(
+                g["blocks_at_capacity"] * g["bytes_per_block"] for g in groups
+            ),
+        )
+
     def pcc_stats(self):
         return {
             "forward_tokens": self._pcc_forward_tokens,
