@@ -57,6 +57,31 @@ This single-layer control does not qualify padded long-context inference.
 On `llm-60`, `vllm-chunk-mixer-shape.EuVROW/mixer.sh` writes
 `mixer-results.json` from the original weight tensors and native traces.
 
+Padding the projections in every residual mixer to 2,055 rows did not
+recover the single-batch result. The complete partitioned prefill gave
+2.5 maximum and 0.500349 RMS error. The fresh worker matched that saved
+row and its continuation with zero repeated prefix forwards. The full
+control and restore are in `vllm-bounded-residual-replay.avJnmg`.
+
+## Independent cached Torch execution
+
+Commit `b1d3c1dcb` ran the Hugging Face decoder with a live cache at each
+layer and the same three input batches as the vLLM worker. Four focused
+tests passed, including a cached indexer crossing partial and complete
+four-token groups. The 67- and 2,055-token single-batch controls matched
+the original Torch and vLLM row hashes. With batches of 1,024, 1,024 and
+seven, vLLM and Torch both chose ID 400. Across all 248,320 logits, maximum
+absolute error was 0.515625 and RMS was 0.109009. Matching the batch
+schedule reduces the discrepancy from 2.421875 and 0.455903 against
+single-batch Torch. Both comparisons exceed the frozen limits.
+
+In `vllm-chunked-torch-oracle.YkVE1d` on `llm-60`, `bash run.sh`
+runs the controls and saves the complete independent FP32 rows. The
+vLLM chunked row SHA-256 begins `d2e588d7852e`, the corresponding
+scheduled Torch row begins `547671aca3a3`, and single-batch Torch
+begins `afa827947fa4`. The cache state and model output on the
+million-position fixture still require qualification.
+
 ## Full-length and four-client fixtures
 
 The retrieval driver reads the original Strata prompt of 1,048,064
