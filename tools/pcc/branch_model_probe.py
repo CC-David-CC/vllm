@@ -136,6 +136,18 @@ def boundary_forks(model, prefix, oracle, directory, *, cold):
     backend = model.backend
     model.cache.entry_limit = 2
     initial = backend.work_counters()
+    expected_forwards = 0 if cold else len(prefix)
+    depth = model.profile["execution"]["speculative_depth"]
+
+    def check_work(before, consumed):
+        after = backend.work_counters()
+        assert after["consumed_tokens"] - before["consumed_tokens"] == consumed
+        verified = after["forward_tokens"] - before["forward_tokens"]
+        assert consumed <= verified <= consumed * (depth + 1)
+        if depth:
+            assert verified == backend.last_native_request["verified_target_tokens"]
+        return verified
+
     checkpoints = directory / "boundary-forks.json"
     if cold:
         saved = json.loads(checkpoints.read_text())
@@ -170,10 +182,7 @@ def boundary_forks(model, prefix, oracle, directory, *, cold):
             before = backend.work_counters()
             turn = model.generate_turn(start, cut)
             assert turn.token_ids == (token,) * cut
-            assert (
-                backend.work_counters()["forward_tokens"] - before["forward_tokens"]
-                == cut
-            )
+            expected_forwards += check_work(before, cut)
             tip = turn.snapshot_id
             receipt = model.save_branch(name, 0, tip, f"save-{name}")
             assert model.save_branch(name, 0, tip, f"save-{name}") == receipt
@@ -189,13 +198,17 @@ def boundary_forks(model, prefix, oracle, directory, *, cold):
         assert suffix.token_ids == (token,) * (8 - cut)
         assert row_digest(suffix.logits) == expected[8]
         assert model.controller(suffix.snapshot_id)["next_draw"] == 8
-        after = backend.work_counters()
-        assert after["forward_tokens"] - before["forward_tokens"] == 8 - cut
+        suffix_forwards = check_work(before, 8 - cut)
+        expected_forwards += suffix_forwards
+        if cold:
+            assert (
+                suffix_forwards == saved["capture"]["branches"][name]["suffix_forwards"]
+            )
         receipts[name] = dict(
             position=len(prefix) + cut,
             row=expected[cut],
             final_row=expected[8],
-            suffix_forwards=8 - cut,
+            suffix_forwards=suffix_forwards,
             receipt=receipt,
         )
 
@@ -210,7 +223,7 @@ def boundary_forks(model, prefix, oracle, directory, *, cold):
     model.cache.clear()
     final = backend.work_counters()
     assert final["free_pages"] == initial["free_pages"] and final["images"] == 0
-    assert final["forward_tokens"] == (9 if cold else len(prefix) + 16)
+    assert final["forward_tokens"] == expected_forwards
     report = dict(
         worker=backend.native_pid,
         branches=receipts,
@@ -232,12 +245,18 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--tokens", type=int, required=True)
     parser.add_argument("--oracle", type=Path, required=True)
+    parser.add_argument("--mtp-depth", type=int, choices=range(4), default=0)
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
     prefix = (FIXTURE * ((args.tokens + len(FIXTURE) - 1) // len(FIXTURE)))[
         : args.tokens
     ]
-    backend = PCCBackend(args.model, max(256, args.tokens + 16), trust_remote_code=True)
+    backend = PCCBackend(
+        args.model,
+        max(256, args.tokens + 16),
+        trust_remote_code=True,
+        mtp_depth=args.mtp_depth,
+    )
     try:
         model = PCCBranchingModel(args.directory / "store", backend, backend.profile)
         if args.mode.startswith("boundary-"):
