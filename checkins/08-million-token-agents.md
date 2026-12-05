@@ -339,7 +339,7 @@ That worker used FP16 attention KV and an FP8 indexer. The vLLM million
 run uses NVFP4 attention KV and has its own retrieval and recovery gates.
 [Payload controls and full-length native comparison](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-long-payload-and-retrieval-controls-20261205.json)
 
-## Prefill timing through position 262,144
+## Prefill timing through position 524,288
 
 Both engines ran on `llm-60` with the official FP8 weights, the E4M3
 indexer and the same canonical million-position input IDs. The table
@@ -352,10 +352,19 @@ KV and internal prefill groups of 32. vLLM used NVFP4 attention KV and
 | 16,384 | 65,536 | 164.94 | 313.98 |
 | 65,536 | 131,072 | 158.03 | 280.81 |
 | 131,072 | 262,144 | 149.87 | 230.56 |
+| 262,144 | 524,288 | 136.81 | 154.02 |
 
 The vLLM timer uses worker timestamps for completed batches. The native
 timer sums the recorded forward time for the same input positions,
 excluding intermediate checkpoint writes. The intervals exclude model
-startup and generation. On the GPU host, run
-`python3 compare-prefill-intervals.py` in `vllm-balanced-million.Dpd56p`.
-[Measured intervals, worker identity and log digests](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-strata-prefill-262144-20261205.json)
+startup and generation. From positions 147,456 to 524,288, 75 system
+samples recorded GPU memory use from 87,609 to 97,157 MiB and at least
+34,217 MiB of available host RAM. The GPU allocator reported failed
+allocations after positions 385,024 and 479,232. The same worker completed
+the next 4,096 positions in each case.
+
+In `vllm-balanced-million.Dpd56p` on the GPU host, run
+`python3 compare-completed-prefill.py 524288 > checked-prefill-524288.json`
+and `python3 halfway-readback.py`. The readback verifies the actual prompt
+bytes, chunk counts and worker identity over the measured intervals.
+[Timings, memory samples and allocator warning evidence](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-strata-prefill-524288-20261205.json)
