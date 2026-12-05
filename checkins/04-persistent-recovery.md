@@ -466,6 +466,35 @@ and reached 2.33301 maximum and 0.47034 RMS on the eighth. The runs used
 `vllm-fp8-expert-split.Y24kRI/{run.sh,control.sh}` and recorded all
 same-history comparisons in `{routed,shared,control}-result.json`.
 
+### Isolating routed experts during FP8 prefill
+
+On `llm-60`, a diagnostic based on `a6a073f16` dispatched only the
+multi-token routed expert calls to vLLM's ordinary Triton implementation.
+It kept reference attention, BF16 KV, the E4M3 indexer, FP32 expert
+scales, shared experts, recurrent layers and single-token arithmetic.
+The comparison read the raw frontier after the original prefill, before
+any save could influence generation.
+
+| Prompt tokens | Max absolute error vs Torch | RMS error | Logits above 0.05 | Torch and diagnostic top ID |
+| ---: | ---: | ---: | ---: | ---: |
+| 67 | 2.75928 | 0.45446 | 225,001 | 123 |
+| 2,055 | 2.52344 | 0.44698 | 224,666 | 400 |
+
+Fresh unmodified workers matched the frozen independent Torch row byte
+for byte at both lengths with identical tokens and execution settings.
+The routed expert path alone can produce a large discrepancy during
+prefill. The 139.95 tokens/s configuration uses DeepGEMM, NVFP4 KV and
+additional optimized operators. The individual contributions to its 3.0
+maximum error have yet to be measured.
+
+The GPU work directory `vllm-fp8-prefill-routed.py1r2j` contains
+`run.sh`, `control.sh`, full tensors and the comparisons at each length.
+To reproduce the dispatch change in `ReferenceMoE._compute`, call
+`self.experts(hidden_states=hidden_states, router_logits=hidden_states)`
+in place of `routed_experts(...)` when `hidden_states.shape[0] > 1`.
+The scratch `reference_arithmetic.py` SHA-256 is
+`1e32461758c7e0cf1565f2418777719678e54c1619a227e4462608bded7abe97`.
+
 ### Faster single-token reference arithmetic
 
 Commit `1ded578b68fd18936064f245aaf0f491bd030ca3` records the existing
