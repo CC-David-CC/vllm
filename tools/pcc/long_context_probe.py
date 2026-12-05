@@ -15,7 +15,7 @@ import regex as re
 from branch_model_probe import row_digest
 from context_time_travel.checkpoint_cache import validate_manifest
 from context_time_travel.execution_receipt import validate_direct_schedule
-from context_time_travel.store import InvalidOperation
+from context_time_travel.store import InvalidOperation, Store
 from probe import write_json
 from tools.qwen4_tokenizer import Qwen4Tokenizer
 
@@ -92,14 +92,19 @@ def fixture_positions(tokenizer, prefix):
 def verify_saved_frontier(directory, warm, prefix):
     sid = warm["snapshot"]
     assert re.fullmatch(r"[0-9a-f]{64}", sid)
-    store = directory / "store"
-    record = (store / "objects" / (sid + ".json")).read_bytes()
-    assert hashlib.sha256(record).hexdigest() == sid
-    checkpoints = store / "checkpoints"
+    store_path = directory / "store"
+    if not (store_path / "refs.json").is_file():
+        raise ValueError("Missing PCC history store")
+    store = Store(store_path)
+    record = store.get_snapshot(sid)
+    root, history = store.lineage(sid)
+    if history != list(prefix):
+        raise ValueError("Saved PCC history differs from the original prompt")
+    checkpoints = store_path / "checkpoints"
     expected = dict(
         schema=3,
         snapshot=sid,
-        model_contract_id=json.loads(record)["model_contract_id"],
+        model_contract_id=record["model_contract_id"],
         execution_profile_id=warm["execution_profile_id"],
         input_identity=PCCBranchingModel._input_identity(prefix),
         execution_schedule=[warm["prefill_schedule"]],
@@ -125,6 +130,7 @@ def verify_saved_frontier(directory, warm, prefix):
         f.seek(manifest["state_bytes"])
         assert hashlib.sha256(f.read()).hexdigest() == warm["saved_row"]
     return dict(
+        history_root=root,
         payload_sha256=checksum,
         payload_bytes=warm["payload_bytes"],
         saved_row=warm["saved_row"],
@@ -138,7 +144,10 @@ def verify_retrieval(args, tokenizer, prefix, prefix_hash):
         json.loads((args.output / f"{mode}.json").read_bytes())
         for mode in ("capture", "reopen")
     )
-    assert warm["worker"] != cold["worker"] and cold["cold_prefix_forwards"] == 0
+    assert warm["worker"] != cold["worker"], "Cold restore reused the capture worker"
+    assert cold["cold_prefix_forwards"] == 0, (
+        f"Cold restore forwarded {cold['cold_prefix_forwards']} prefix tokens"
+    )
     assert warm["warm_prefix_forwards"] == len(prefix)
     for key in ("snapshot", "execution_profile_id", "saved_row"):
         assert warm[key] == cold[key]
@@ -168,10 +177,10 @@ def verify_retrieval(args, tokenizer, prefix, prefix_hash):
         answer_error=fields["answer_error"],
         retrieval=retrieval(fields["visible_answer"]),
     )
-    write_json(args.output / "verified-retrieval.json", result)
     assert result["answer_error"] is None and all(result["retrieval"].values()), (
         "Visible retrieval failed"
     )
+    write_json(args.output / "verified-retrieval.json", result)
 
 
 def check_full_row(row):
