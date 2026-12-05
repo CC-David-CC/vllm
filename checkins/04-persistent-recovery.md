@@ -528,6 +528,15 @@ in `vllm-fast-expert-operands.uZ5EaR` under the check-in 04 work directory
 repeats the two captures and the independent comparisons.
 [Tensor hashes and per-layer results](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-deepgemm-operands-20261205.json)
 
+A compiled follow-up rounded the router weights through BF16 before
+DeepGEMM consumed them at every layer. On the 2,055-token fixture, maximum
+error decreased from 3.0 to 2.375 and RMS from 0.50864 to 0.42145. At 67
+tokens maximum error increased from 2.67969 to 3.09570 and RMS from
+0.50709 to 0.62834. Both runs kept the same top token as Torch and both
+failed the full-logit limits. This experiment used the original compressed
+KV and E8M0 expert scales, with MTP off. Throughput was not timed.
+[Router-rounding controls and verified row hashes](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-router-rounding-20261205.json)
+
 ### Faster single-token reference arithmetic
 
 Commit `1ded578b68fd18936064f245aaf0f491bd030ca3` records the existing
