@@ -165,6 +165,9 @@ def public_generation(engine, directory, prefix, prompt=None, *, mtp_depth=0):
 def make_engine(args, length, *, with_image=False):
     from vllm import LLM
 
+    grouped_qsa = getattr(args, "reference_grouped_qsa", False)
+    if grouped_qsa and not args.reference_arithmetic:
+        raise ValueError("Grouped reference attention requires reference arithmetic")
     engine_capacity = max(length + 16, 256)
     mtp_depth = getattr(args, "mtp_depth", 0)
     return LLM(
@@ -209,7 +212,10 @@ def make_engine(args, length, *, with_image=False):
         gpu_memory_utilization=0.88,
         enforce_eager=not args.cuda_graphs,
         enable_flashinfer_autotune=False,
-        additional_config={"qwen4_reference_arithmetic": args.reference_arithmetic},
+        additional_config={
+            "qwen4_reference_arithmetic": args.reference_arithmetic,
+            "qwen4_reference_grouped_qsa": grouped_qsa,
+        },
         moe_backend=args.moe_backend,
         gdn_prefill_backend=(
             None if args.gdn_prefill_backend == "auto" else args.gdn_prefill_backend
@@ -352,6 +358,7 @@ def main():
         command.add_argument("--model", type=Path, required=True)
         command.add_argument("--hf-config", type=Path)
         command.add_argument("--reference-arithmetic", action="store_true")
+        command.add_argument("--reference-grouped-qsa", action="store_true")
         command.add_argument("--cuda-graphs", action="store_true")
         command.add_argument("--engram", choices=("gpu", "cpu", "disk"), required=True)
         command.add_argument("--cache-dtype", choices=("auto", "nvfp4"), default="auto")

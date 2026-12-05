@@ -180,6 +180,7 @@ def main():
     parser.add_argument("--prefix-ids", type=Path, required=True)
     parser.add_argument("--capacity", type=int, default=FULL_CAPACITY)
     parser.add_argument("--prefill-chunk", type=int, default=1024)
+    parser.add_argument("--reference-grouped-qsa", action="store_true")
     parser.add_argument("--kv-cache-dtype", choices=("auto", "nvfp4"), required=True)
     parser.add_argument("--resident-cache-bytes", type=int, default=32 * 1024**3)
     args = parser.parse_args()
@@ -199,6 +200,7 @@ def main():
             args.capacity,
             trust_remote_code=True,
             prefill_chunk=args.prefill_chunk,
+            reference_grouped_qsa=args.reference_grouped_qsa,
             kv_cache_dtype=args.kv_cache_dtype,
             indexer_kv_dtype="fp8",
             resident_cache_bytes=args.resident_cache_bytes,

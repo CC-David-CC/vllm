@@ -40,6 +40,7 @@ def server_parser():
     parser.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"))
     parser.add_argument("--two-frame-video", action="store_true")
     parser.add_argument("--mtp-depth", type=int, choices=range(4), default=0)
+    parser.add_argument("--reference-grouped-qsa", action="store_true")
     parser.add_argument("--kv-cache-dtype", choices=("auto", "nvfp4"))
     parser.add_argument("--indexer-kv-dtype", choices=("auto", "fp8"))
     parser.add_argument("--trust-remote-code", action="store_true")
@@ -63,6 +64,7 @@ def open_server(args, key):
             kv_cache_dtype=args.kv_cache_dtype,
             indexer_kv_dtype=args.indexer_kv_dtype,
             prefill_chunk=args.prefill_chunk,
+            reference_grouped_qsa=args.reference_grouped_qsa,
             resident_cache_bytes=args.resident_cache_bytes,
         )
         try:

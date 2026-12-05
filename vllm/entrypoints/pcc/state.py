@@ -81,6 +81,11 @@ def profile(runner):
             if vllm_config.additional_config.get("qwen4_reference_arithmetic")
             else {}
         ),
+        **(
+            {"qsa_kernel": "torch-grouped-kv-v1"}
+            if vllm_config.additional_config.get("qwen4_reference_grouped_qsa")
+            else {}
+        ),
         "engram_cpu_offload": engram.cpu_offload,
         "engram_disk_offload": engram.disk_offload,
         "groups": [

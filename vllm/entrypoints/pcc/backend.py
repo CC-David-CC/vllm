@@ -74,6 +74,7 @@ class PCCBackend:
         kv_cache_dtype: Literal["auto", "nvfp4"] | None = None,
         indexer_kv_dtype: Literal["auto", "fp8"] | None = None,
         prefill_chunk: int | None = None,
+        reference_grouped_qsa: bool = False,
         resident_cache_bytes: int = 4 * 1024**3,
     ):
         from context_time_travel.execution_receipt import (
@@ -93,6 +94,10 @@ class PCCBackend:
         if execution_profile not in ("reference", "experimental-blackwell-fp8"):
             raise ValueError(f"Unknown PCC execution profile {execution_profile!r}")
         reference = execution_profile == "reference"
+        if reference_grouped_qsa and not reference:
+            raise ValueError(
+                "Grouped reference attention requires reference arithmetic"
+            )
         if (
             type(mtp_depth) is not int
             or mtp_depth not in range(4)
@@ -163,7 +168,10 @@ class PCCBackend:
             kv_cache_dtype=kv_cache_dtype,
             attention_config={"indexer_kv_dtype": indexer_kv_dtype},
             engram_config={"disk_offload": not fp8, "cpu_offload": False},
-            additional_config={"qwen4_reference_arithmetic": reference},
+            additional_config={
+                "qwen4_reference_arithmetic": reference,
+                "qwen4_reference_grouped_qsa": reference_grouped_qsa,
+            },
             worker_extension_cls=f"{PCCWorker.__module__}.{PCCWorker.__qualname__}",
         )
         self._lock = threading.RLock()
