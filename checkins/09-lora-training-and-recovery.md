@@ -1,8 +1,10 @@
 # 09 Frozen BF16 adapter training and recovery
 
-Training and optimizer restart passed on the official BF16 checkpoint on
-`llm-60`. Adapter-bound vLLM inference, disk restart and continuation
-are pending. The candidate is unpromoted.
+Check-in 09 passed on the official BF16 checkpoint on `llm-60`.
+PCC reproduced training and optimizer restart byte for byte. vLLM loaded
+the owner-approved rank-eight output-head adapter, restored its interrupted
+branch in a fresh process, and matched independent Torch across all six
+complete continuation rows. This qualification covers BF16 text with MTP off.
 
 ## Training scope
 
@@ -162,13 +164,75 @@ the same deliberate 0.125 error in one logit. Both greedy choices still
 agreed. The original checkpoint and its comparison tensors were preserved.
 [Reproduction commands, page size, per-row hashes and negative controls](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-bf16-lora-cached-base-recovery-20261205.json)
 
-## Open adapter-serving gate
+## Approved adapter serving and fresh-process recovery
 
-The selected candidate requires owner approval for vLLM activation.
-The GPU gate compares both adapted rows against the independent
-predictions at the frozen 0.05 maximum and 0.005 RMS limits. A fresh
-worker must recover the interrupted branch with zero prefix forwards,
-reproduce five committed tokens and all six full rows, and preserve the
-adapter identity and terminal controller. An adapter-free worker must
-refuse the adapted snapshot before doing any forward work.
-[Independent adapted-row predictions](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-frozen-lora-heldout-rows-20261205.json)
+The owner selected the candidate by the version-manifest SHA-256 in the
+training table above. The run used vLLM integration commit `846eac75b`
+and PCC `649475abd8cf098e3d39ca10f9fcd5f9c0828ada`. Adapter activation is explicit on each worker.
+The first worker compared both held-out prompts with the independently
+saved Torch predictions, using the frozen 0.05 maximum and 0.005 RMS limits.
+
+| Held-out prompt | Logits changed from base | Max / RMS error vs adapted Torch |
+| --- | ---: | ---: |
+| Workshop, 14 tokens | 236,719 of 248,320 | 0 / 0 |
+| Opposite of up, 10 tokens | 232,767 of 248,320 | 0 / 0 |
+
+After three generated tokens, worker 1920454 saved the branch at
+position 17 inside a 1,088-token attention page. Fresh worker 1921581
+reopened the 139,887,632-byte payload in 0.205 s after startup with zero
+prefix forwards. Its restored row and all five subsequent rows matched
+both the original worker and independent Torch byte for byte. With legal
+IDs 123 and 400, both workers committed five copies of ID 400 and reached
+the same terminal snapshot and controller. Worker 1922694, started with
+base weights alone, refused the adapted branch before any forward and
+matched the frozen base logits on both held-out prompts.
+
+On `llm-60`, run `bash serve-selected.sh` in
+`vllm-lora-cached-qualification.GjTekv` with the version file, manifest
+digest, features directory and held-out reference from the receipt below.
+The runner creates a fresh store for each run. The receipt includes the
+adapter and controller bindings, raw tensor hashes and per-position
+comparisons for all 248,320 logits.
+[Three-worker recovery receipt, frozen inputs and exact command](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-approved-bf16-lora-recovery-20261205.json)
+
+## Adapter metadata and recovery-probe controls
+
+Seven CPU allocator tests passed on `llm-60`. Both base and adapter-bound
+requests shared a complete page and received a private write tail.
+Capture and fork refused a base request against an adapter binding,
+a changed name, ID or path, and an in-place reload. Each refusal
+preserved the original page table and free-page count. These cases use
+LoRA request metadata and the real vLLM block pool without loading
+adapter weights. Run `bash adapter-tests/run.sh` in
+`vllm-lora-qualified-gdn.AHGk8Z` to repeat them. The test source Git blob was
+`267edc3d94a4e2e80ee184d3609b3cf9cac40bb8`.
+
+The public PCC input contract now exposes the SHA-256 binding of the
+selected PEFT configuration and factors. Previously the model ID bound
+those files, but its public adapter list was empty. The serving probe
+reads the expected binding from the pinned training checkpoint and checks
+it at capture and cold reopen.
+
+In `vllm-lora-public-contract.wLQhIs` on `llm-60`, run
+`CUDA_VISIBLE_DEVICES='' bash env.sh check-contract.py`. With a synthetic
+CPU worker, two fresh staging paths gave the same model ID. Changing
+either file changed the ID. PCC refused an incompatible public input
+contract. Worker startup also refused a missing, unexpected or different
+adapter digest. The archived-row test in `archive-contract.py` refused
+a changed binding on reopen. These tests exercised metadata validation.
+
+The serving probe saves both complete held-out rows, the warm continuation
+and the independently reopened continuation. It resolves the saved branch
+head after restart and compares the payload checksum, model and execution
+identities, consumed token count, full token history, terminal snapshot and
+controller. The five continuation steps must consume exactly five forwards.
+
+On `llm-60`, CPU tests of probe blob
+`00e2964bdb62f78c8ae3dc549e3424efc48dd423` read all four frozen
+base and adapted rows back with matching digests. The held-out check rejected
+a changed input history, a changed logit and swapped rows. A separate test
+fed six archived BF16 base-model rows through the cold verifier. It rejected
+seven changes to the branch, payload, forward count, histories, terminal
+identity and row values. Both tests exercised the verifier with recorded
+data.
+[Commands, inputs and CPU control results](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-lora-readback-controls-20261205.json)
