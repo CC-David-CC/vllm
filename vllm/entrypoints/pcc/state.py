@@ -81,6 +81,11 @@ def profile(runner):
             if vllm_config.additional_config.get("qwen4_reference_arithmetic")
             else {}
         ),
+        **(
+            {"gdn_decode_reduction": "torch-key-axis-sum-v1"}
+            if vllm_config.additional_config.get("qwen4_reference_gdn_sum")
+            else {}
+        ),
         "engram_cpu_offload": engram.cpu_offload,
         "engram_disk_offload": engram.disk_offload,
         "groups": [

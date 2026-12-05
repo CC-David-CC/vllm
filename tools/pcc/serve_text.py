@@ -41,6 +41,7 @@ def server_parser():
     parser.add_argument("--two-frame-video", action="store_true")
     parser.add_argument("--mtp-depth", type=int, choices=range(4), default=0)
     parser.add_argument("--kv-cache-dtype", choices=("auto", "nvfp4"))
+    parser.add_argument("--reference-gdn-sum", action="store_true")
     parser.add_argument("--indexer-kv-dtype", choices=("auto", "fp8"))
     parser.add_argument("--trust-remote-code", action="store_true")
     return parser
@@ -62,6 +63,7 @@ def open_server(args, key):
             mtp_depth=args.mtp_depth,
             kv_cache_dtype=args.kv_cache_dtype,
             indexer_kv_dtype=args.indexer_kv_dtype,
+            reference_gdn_sum=args.reference_gdn_sum,
             prefill_chunk=args.prefill_chunk,
             resident_cache_bytes=args.resident_cache_bytes,
         )
