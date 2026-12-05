@@ -2,8 +2,9 @@
 
 The MTP-off reference profiles passed the fresh-process, corruption,
 publication and explicit reconstruction tests below for BF16 and FP8.
-Speculative draft state is outside these profiles and remains open for
-check-in 06.
+With MTP enabled, both checkpoints also passed fresh-process recovery
+at draft depths one through three, including interrupted and rejected
+drafts. [MTP recovery commands and results](06-vllm-mtp.md)
 
 The initial probe runs an isolated vLLM worker through the existing worker
 extension interface. It allocates pages through `KVCacheManager`, uses the

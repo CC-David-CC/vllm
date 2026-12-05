@@ -1,11 +1,12 @@
 # 02 Text inference
 
-The single-sequence eager reference profile passed the text inference
-gates on both official checkpoints at 67 and 2,055 tokens. Every
-independent full-logit frontier, fresh-process continuation and public
-generation row matched byte for byte. The optimized BF16 and FP8 profiles
-still exceed the independent numerical limits. See the measured profile
-and reproduction commands at the end of this check-in.
+On both official checkpoints, the single-sequence reference profile
+matched independent Torch across all 248,320 logits after prefill at 67
+and 2,055 tokens. Fresh workers reproduced the public vLLM continuation
+rows byte for byte. On BF16, matching Torch on the five subsequent
+cached decode steps at 2,055 requires `--reference-gdn-sum`. The earlier
+GDN reduction reached 2.56250 maximum error on that sequence. The
+optimized BF16 and FP8 profiles also exceed the independent limits.
 
 The vLLM worker records all 248,320 raw logits before sampler masking. Tests
 must use the same official checkpoint, consumed token IDs, precision, cache
