@@ -2,7 +2,7 @@
 
 In progress. Public greedy text passed at depths zero through three with
 both official checkpoints. The authenticated PCC service at `8296a264d`
-passed depth-three cancellation, fork and cold continuation. Direct PCC
+passed cancellation, fork and cold continuation at depths one through three. Direct PCC
 turns also passed interruption inside a verification window for both
 prompt lengths and precisions.
 
@@ -223,23 +223,33 @@ indexer and disk-backed lexical embeddings.
 The authenticated client streamed four tokens, forked the consumed
 snapshot and generated eight more. Cancelling a second stream preserved
 the source head. A new server resumed that head with zero prefix forwards.
-Both continuations matched the depth-zero release's 248,320 terminal
-logits byte for byte. The original 67- and 2,055-token frontiers matched
+All six cases reproduced the eight depth-zero token IDs and its 248,320
+terminal logits byte for byte. The original 67- and 2,055-token frontiers matched
 independent Torch for both formats.
 
-| Depth three | Committed tokens | Verified target positions | Accepted / proposed drafts | Full rows exported, warm / cold |
-| --- | ---: | ---: | ---: | ---: |
-| BF16 | 8 | 8 | 6 / 6 | 1 / 2 |
-| FP8 | 8 | 9 | 5 / 6 | 1 / 2 |
+| Weights | MTP depth | Committed tokens | Verified target positions | Accepted / proposed drafts | Full rows exported, warm / cold |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 1 | 8 | 8 | 4 / 4 | 1 / 2 |
+| FP8 | 1 | 8 | 8 | 4 / 4 | 1 / 2 |
+| BF16 | 2 | 8 | 9 | 6 / 6 | 1 / 2 |
+| FP8 | 2 | 8 | 9 | 6 / 6 | 1 / 2 |
+| BF16 | 3 | 8 | 8 | 6 / 6 | 1 / 2 |
+| FP8 | 3 | 8 | 9 | 5 / 6 | 1 / 2 |
 
 A separate PCC controller test forked at each of the first eight
 generated positions. Every full row matched the depth-zero trajectory.
 It then interrupted after two delivered tokens, published that cut, and
 reopened it in a fresh process. The next six tokens, terminal row,
 controller digest and native verification schedule matched the warm
-continuation. The two short restarts verified 17 target positions for
-BF16 and 13 for FP8. Each long restart verified ten. All four restored
-the saved frontier without a prefix forward.
+continuation. All 12 cases restored their saved frontier with zero prefix
+forwards. The table counts target positions verified after reopening to
+deliver six additional tokens.
+
+| MTP depth | BF16, 67-token prompt | BF16, 2,055 | FP8, 67 | FP8, 2,055 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 10 | 7 | 8 | 7 |
+| 2 | 13 | 8 | 10 | 8 |
+| 3 | 17 | 10 | 13 | 10 |
 
 On `llm-60`, the commands below run from
 `/mnt/fast_cache/work/pcc-qwen4-integration/vllm-mtp-service-qualification.56kmn4`
@@ -248,9 +258,10 @@ and 451 PCC source blobs to the two commits. The vLLM CPU suite passed
 31 cases and the PCC selected-token suite passed seven.
 
 ```bash
-bash matrix.sh http-bf16-3 http-fp8-3 turn-bf16-3 turn-fp8-3
+bash matrix.sh http-bf16-3 turn-fp8-3 turn-bf16-3 http-fp8-3 \
+    turn-fp8-1 turn-bf16-1 turn-fp8-2 turn-bf16-2 \
+    http-fp8-1 http-bf16-1 http-fp8-2 http-bf16-2
 ```
 
-Authenticated depth-one and depth-two qualification, constrained selection
-at positive depth and divergent forks across an attention page are in
-progress. Check-in 07 covers serving speed.
+Constrained token selection at positive depth and divergent forks across
+an attention page are in progress. Check-in 07 covers serving speed.
