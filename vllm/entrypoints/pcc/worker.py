@@ -55,7 +55,9 @@ class _Image:
 class PCCWorker:
     model_runner: Any  # Provided by the vLLM worker extension interface.
 
-    def pcc_open(self, execution_profile="reference", two_frame_video=False):
+    def pcc_open(
+        self, execution_profile="reference", two_frame_video=False, adapter=None
+    ):
         runner = self.model_runner
         if hasattr(self, "_pcc_images") or runner.req_states.req_id_to_index:
             raise RuntimeError("PCC requires an idle, dedicated engine")
@@ -101,6 +103,14 @@ class PCCWorker:
         )
         self._pcc_manager = self._pcc_scheduler.kv_cache_manager
         self._pcc_video = two_frame_video
+        lora_request = None
+        if adapter is not None:
+            from vllm.lora.request import LoRARequest
+
+            lora_request = LoRARequest(*adapter)
+        if (lora_request is None) != (config.lora_config is None):
+            raise ValueError("PCC worker and request disagree on adapter selection")
+        self._pcc_lora = lora_request
         self._pcc_depth = runner.num_speculative_steps
         self._turn = SpeculativeTurn(self) if self._pcc_depth else NativeTurn(self)
         self._pcc_mtp_verified = self._pcc_mtp_consumed = 0
@@ -119,6 +129,8 @@ class PCCWorker:
             )
         self._pcc_profile = profile(runner)
         self._pcc_profile.pop("model")
+        if lora_request is not None:
+            self._pcc_profile["adapter_sha256"] = lora_request.lora_name
         if self._pcc_depth:
             self._pcc_profile["mtp_depth"] = self._pcc_depth
         self._pcc_profile["source_version"] = __version__
@@ -263,7 +275,9 @@ class PCCWorker:
             raw = None
         else:
             raw = frontier.numpy().tobytes()
-        owner = ResidentKVSnapshot.take(self._pcc_manager, request)
+        owner = ResidentKVSnapshot.take(
+            self._pcc_manager, request, bound_lora=self._pcc_lora
+        )
         try:
             tables = owner.get_block_ids()
             rows = page_rows(self._pcc_views, tables)
@@ -303,7 +317,9 @@ class PCCWorker:
         req_id = uuid4().hex
         prompt = [*prefix, *ids] if additions else list(prefix or ids)
         features = self._pcc_features([*prefix, *ids], images) if images else []
-        request = Request(req_id, prompt, params, pooling_params=None)
+        request = Request(
+            req_id, prompt, params, pooling_params=None, lora_request=self._pcc_lora
+        )
         request.num_computed_tokens = len(prefix)
         manager = self._pcc_manager
         chunks = []
@@ -329,6 +345,7 @@ class PCCWorker:
                     computed=pos,
                     features=features,
                     request_id=req_id,
+                    lora_request=request.lora_request,
                 )
             else:
                 schedule = SchedulerOutput.make_empty()
@@ -536,7 +553,13 @@ class PCCWorker:
             self._pcc_views, page_rows(self._pcc_views, saved_tables), state
         )
         params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=1)
-        request = Request(uuid4().hex, history, params, pooling_params=None)
+        request = Request(
+            uuid4().hex,
+            history,
+            params,
+            pooling_params=None,
+            lora_request=self._pcc_lora,
+        )
         manager = self._pcc_manager
         try:
             if manager.allocate_slots(request, len(history)) is None:

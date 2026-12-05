@@ -250,6 +250,7 @@ def new_schedule(
     *,
     computed=0,
     features=(),
+    lora_request=None,
 ):
     schedule = SchedulerOutput.make_empty()
     schedule.scheduled_new_reqs = [
@@ -261,7 +262,7 @@ def new_schedule(
             pooling_params=None,
             block_ids=tables,
             num_computed_tokens=computed if seed is None else len(prefix),
-            lora_request=None,
+            lora_request=lora_request,
             prefill_token_ids=prefix if seed is None else prefix + [seed],
         )
     ]

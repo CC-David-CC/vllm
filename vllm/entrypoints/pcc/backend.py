@@ -5,6 +5,7 @@
 import hashlib
 import json
 import queue
+import shutil
 import struct
 import tempfile
 import threading
@@ -77,6 +78,8 @@ class PCCBackend:
         reference_gdn_sum: bool = False,
         reference_grouped_qsa: bool = False,
         resident_cache_bytes: int = 4 * 1024**3,
+        adapter_version: Path | None = None,
+        adapter_version_sha256: str | None = None,
     ):
         from context_time_travel.execution_receipt import (
             DIRECT_RESUME_CONTRACT,
@@ -139,6 +142,17 @@ class PCCBackend:
             name: sha256_file(model / name)
             for name in sorted(set(index["weight_map"].values()))
         }
+        weight_id = _identity(weights)
+        if (adapter_version is None) != (adapter_version_sha256 is None):
+            raise ValueError(
+                "An adapter version requires its approved manifest SHA-256"
+            )
+        if adapter_version is not None and (
+            fp8 or not reference or mtp_depth or images
+        ):
+            raise ValueError(
+                "PCC adapter serving requires reference BF16 text with MTP off"
+            )
         engine_options: dict[str, Any] = (
             {"enable_mm_embeds": True, "limit_mm_per_prompt": {"image": 0, "video": 0}}
             if images
@@ -151,6 +165,24 @@ class PCCBackend:
                     "num_speculative_tokens": mtp_depth,
                 },
                 async_scheduling=False,
+            )
+        adapter_source = None
+        if adapter_version is not None and adapter_version_sha256 is not None:
+            from tools.qwen4_pytorch_lora import read_candidate
+
+            candidate, checkpoint, source = read_candidate(
+                adapter_version, adapter_version_sha256, weights_only=True
+            )
+            if candidate["base_sha256"] != weight_id:
+                raise ValueError("Approved adapter belongs to different base weights")
+            adapter_source = source, checkpoint["files"]
+            engine_options.update(
+                enable_lora=True,
+                max_loras=1,
+                max_lora_rank=8,
+                lora_dtype="bfloat16",
+                lora_split_k_reduction="kernel",
+                lora_target_modules=["lm_head"],
             )
         self._engine = LLM(
             model=str(model),
@@ -189,9 +221,41 @@ class PCCBackend:
         )
         self._leases: dict[_Lease, int] = {}
         self._closed = False
+        self._adapter_dir = None
         try:
+            lora_request = None
+            if adapter_source is not None:
+                from vllm.lora.request import LoRARequest
+
+                source, files = adapter_source
+                self._adapter_dir = tempfile.TemporaryDirectory(prefix="pcc-head-lora-")
+                directory = Path(self._adapter_dir.name)
+                for name in ("adapter_model.safetensors", "adapter_config.json"):
+                    shutil.copyfile(source / name, directory / name)
+                    if sha256_file(directory / name) != files[name]:
+                        raise ValueError("Adapter changed while staging its weights")
+                identity = _identity(
+                    {
+                        n: files[n]
+                        for n in ("adapter_model.safetensors", "adapter_config.json")
+                    }
+                )
+                lora_request = LoRARequest(identity, 1, str(directory))
+                if not self._engine.llm_engine.add_lora(
+                    lora_request
+                ) or not self._engine.llm_engine.pin_lora(1):
+                    raise ValueError("vLLM could not load and pin the approved adapter")
             self.native_pid, worker = self._rpc(
-                PCCWorker.pcc_open, execution_profile, two_frame_video
+                PCCWorker.pcc_open,
+                execution_profile,
+                two_frame_video,
+                (
+                    lora_request.lora_name,
+                    lora_request.lora_int_id,
+                    lora_request.lora_path,
+                )
+                if lora_request is not None
+                else None,
             )
             if worker.get("mtp_depth", 0) != mtp_depth:
                 raise ValueError("Worker MTP depth differs from its PCC profile")
@@ -205,10 +269,16 @@ class PCCBackend:
             self._eos = generation.get("eos_token_id", self._text["eos_token_id"])
             if isinstance(self._eos, int):
                 self._eos = [self._eos]
-            weight_id = _identity(weights)
-            model_id = _identity(
-                {"weights": weight_id, "files": worker["model_manifest"]}
-            )
+            model_identity = {"weights": weight_id, "files": worker["model_manifest"]}
+            self._adapter_sha256 = worker.get("adapter_sha256")
+            requested = lora_request.lora_name if lora_request is not None else None
+            if self._adapter_sha256 != requested:
+                raise ValueError(
+                    "PCC worker and owner disagree on the attached adapter"
+                )
+            if lora_request is not None:
+                model_identity["adapter"] = lora_request.lora_name
+            model_id = _identity(model_identity)
             runtime = Path(vllm.__file__).parent
             closure = {
                 str(file.relative_to(runtime)): sha256_file(file)
@@ -329,7 +399,10 @@ class PCCBackend:
         raise KeyError(key)
 
     def contract_fields(self):  # unref: ignore[unused-method]
-        return {"tokenizer_identity": self._tokenizer_id}
+        fields = {"tokenizer_identity": self._tokenizer_id}
+        if self._adapter_sha256 is not None:
+            fields["adapters"] = (self._adapter_sha256,)
+        return fields
 
     def capabilities(self):
         from context_time_travel.capabilities import NativeCapabilities
@@ -703,4 +776,8 @@ class PCCBackend:
         with self._lock:
             if not self._closed:
                 self._closed = True
-                self._engine.llm_engine.engine_core.shutdown()
+                try:
+                    self._engine.llm_engine.engine_core.shutdown()
+                finally:
+                    if self._adapter_dir is not None:
+                        self._adapter_dir.cleanup()

@@ -631,13 +631,17 @@ class ReferenceDecoderLayer(Qwen4ExpDecoderLayer):
                 "Qwen4 reference arithmetic requires one eager sequence on a single GPU"
             )
         if (
-            config.lora_config
-            or config.cache_config.enable_prefix_caching
+            config.cache_config.enable_prefix_caching
             or config.cache_config.enable_extensible_kv_cache
         ):
+            raise ValueError("Qwen4 reference arithmetic requires prefix caching off")
+        if config.lora_config is not None and (
+            config.lora_config.target_modules != ["lm_head"]
+            or config.quant_config is not None
+            or config.speculative_config is not None
+        ):
             raise ValueError(
-                "Qwen4 reference arithmetic requires base weights "
-                "and prefix caching off"
+                "Reference LoRA requires a BF16 output-head adapter with MTP off"
             )
         if (
             config.kernel_config.moe_backend != "triton"

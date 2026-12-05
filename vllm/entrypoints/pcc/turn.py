@@ -67,7 +67,14 @@ class NativeTurn:
             self.worker._pcc_manager.max_model_len,
             allowed,
         )
-        req = Request(request_id, prefix, params, None, resumable=True)
+        req = Request(
+            request_id,
+            prefix,
+            params,
+            None,
+            resumable=True,
+            lora_request=self.worker._pcc_lora,
+        )
         req.append_output_token_ids(first)
         req.num_computed_tokens = len(prefix)
         self.request = req
@@ -147,6 +154,7 @@ class NativeTurn:
                 zero_ids=self.worker._pcc_manager.take_new_block_ids(),
                 request_id=req.request_id,
                 features=self.features,
+                lora_request=req.lora_request,
             )
             schedule.kv_cache_block_copies = self.first_copies
             frontier, record = run_step(self.worker.model_runner, schedule, pos)

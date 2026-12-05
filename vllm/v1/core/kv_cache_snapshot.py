@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Self
 
+from vllm.lora.request import LoRARequest
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy
@@ -32,16 +33,24 @@ class ResidentKVSnapshot:
     _cache_salt: str | None
     _blocks: KVCacheBlocks | None
     _shared_counts: tuple[int, ...]
+    _bound_adapter: tuple[str, int, str] | None = None
 
     @classmethod
-    def take(cls, manager: KVCacheManager, request: Request) -> Self:
+    def take(
+        cls,
+        manager: KVCacheManager,
+        request: Request,
+        *,
+        bound_lora: LoRARequest | None = None,
+    ) -> Self:
         """Transfer a request's consumed frontier from the scheduler to a snapshot."""
         length = request.num_computed_tokens
         if not 0 < length <= request.num_tokens:
             raise ValueError("A snapshot requires a consumed token frontier")
         if manager.enable_caching:
             raise ValueError("Resident hybrid snapshots require prefix caching off")
-        cls._validate_request(request)
+        adapter = cls._adapter_key(bound_lora)
+        cls._validate_request(request, adapter)
         shared_counts = []
         tables: list[tuple[KVCacheBlock, ...]] = []
         groups = manager.coordinator.single_type_managers
@@ -74,6 +83,7 @@ class ResidentKVSnapshot:
             request.cache_salt,
             KVCacheBlocks(tuple(tables)),
             tuple(shared_counts),
+            adapter,
         )
         for table in tables:
             manager.block_pool.touch(table)
@@ -81,14 +91,26 @@ class ResidentKVSnapshot:
         return snapshot
 
     @staticmethod
-    def _validate_request(request: Request) -> None:
+    def _adapter_key(lora: LoRARequest | None) -> tuple[str, int, str] | None:
+        if lora is None:
+            return None
+        if lora.load_inplace:
+            raise ValueError("A resident snapshot requires immutable adapter weights")
+        return lora.lora_name, lora.lora_int_id, lora.lora_path
+
+    @classmethod
+    def _validate_request(
+        cls, request: Request, bound_adapter: tuple[str, int, str] | None
+    ) -> None:
         if (
             request.num_in_flight_tokens
-            or request.lora_request is not None
+            or cls._adapter_key(request.lora_request) != bound_adapter
             or request.prompt_embeds is not None
             or request.mm_features
         ):
-            raise ValueError("Forks require a completed base-model token frontier")
+            raise ValueError(
+                "Forks require a completed token frontier with the same bound adapter"
+            )
 
     def get_block_ids(self) -> tuple[list[int], ...]:
         if self._blocks is None:
@@ -108,7 +130,7 @@ class ResidentKVSnapshot:
         """Allocate private write targets and supply the worker's first-step copies."""
         if self._blocks is None:
             raise ValueError("Resident snapshot was released")
-        self._validate_request(request)
+        self._validate_request(request, self._bound_adapter)
         length = len(self.prefix)
         if (
             request.cache_salt != self._cache_salt

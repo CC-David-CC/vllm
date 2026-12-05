@@ -44,6 +44,8 @@ def server_parser():
     parser.add_argument("--kv-cache-dtype", choices=("auto", "nvfp4"))
     parser.add_argument("--reference-gdn-sum", action="store_true")
     parser.add_argument("--indexer-kv-dtype", choices=("auto", "fp8"))
+    parser.add_argument("--approved-adapter-version", type=Path)
+    parser.add_argument("--approved-adapter-sha256")
     parser.add_argument("--trust-remote-code", action="store_true")
     return parser
 
@@ -68,6 +70,8 @@ def open_server(args, key):
             prefill_chunk=args.prefill_chunk,
             reference_grouped_qsa=args.reference_grouped_qsa,
             resident_cache_bytes=args.resident_cache_bytes,
+            adapter_version=args.approved_adapter_version,
+            adapter_version_sha256=args.approved_adapter_sha256,
         )
         try:
             model = PCCBranchingModel(args.store, backend, backend.profile)
