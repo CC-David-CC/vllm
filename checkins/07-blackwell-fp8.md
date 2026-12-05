@@ -61,3 +61,35 @@ durable receipt. The aggregate rate includes queueing and publication,
 from the earliest request start to the latest receipt. All completed
 streams for a given prompt must reproduce the same token digest and
 terminal logit row at both depths and both concurrency levels.
+
+## First GPU matrix
+
+Six of eight cases matched independent Torch byte for byte. The error
+limits remained 0.05 maximum and 0.005 RMS. Each cell below compares the
+captured FP32 row with Torch using the same declared cache precision.
+
+| Attention K/V | Sparse indexer | 67 positions max / RMS | 2,055 positions max / RMS |
+| --- | --- | ---: | ---: |
+| BF16 | BF16 | 0 / 0 | 0.28125 / 0.0582203 |
+| BF16 | E4M3 | 0 / 0 | 0 / 0 |
+| NVFP4 | BF16 | 0 / 0 | 0 / 0 |
+| NVFP4 | E4M3 | 0 / 0 | 2.0703125 / 0.2665894 |
+
+The six passing cases also reproduced the first row and eight
+continuation rows through public generation and fresh-process disk
+restore, with zero prefix forwards. On the combined 67-token case,
+public depth three matched depth zero, and its fresh worker resumed
+after a draft rejection at position 70 and matched through position 75.
+The failing medium cases stopped at the independent comparison. Their
+top five token IDs agreed in order in both cases.
+
+Changing the attention cache from BF16 to NVFP4 at 67 tokens changed
+246,584 of 248,320 vLLM logits, with maximum 2.6953125 and RMS 0.49669.
+The two cache formats each matched their own independent reference
+exactly. Changing the indexer precision there left the whole row
+identical. The 2,055-token prompt crosses the 2,048-token sparse
+selection budget.
+
+Five focused tests passed, including the CUDA packed-page reader test.
+The matrix exited 1 and the serving timing gate stayed closed.
+[Raw row hashes, measured errors and restart counters](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-blackwell-cache-matrix-20261205.json)
