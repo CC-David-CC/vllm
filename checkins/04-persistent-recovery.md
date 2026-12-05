@@ -728,3 +728,18 @@ with empty `bf16` and `fp8` output directories. It invokes
 with `--tokens 2173` and the corresponding public replay from check-in
 03. Each profile's `boundary-forks.json` and `boundary-reopen.json` record
 the worker identities, logits digests, disk receipts and measured work.
+
+### BF16 cached-reduction profile binding
+
+At `6758fe9cf`, a fresh worker using the earlier GDN arithmetic reopened
+the earlier 2,055-token raw BF16 checkpoint and reproduced the saved
+frontier and all eight continuation rows. The same configuration refused
+a checkpoint written with `--reference-gdn-sum` at the live-profile check.
+Both manifest profiles were identical except for the new reduction field.
+This checks the native serialization boundary. A PCC branch also binds
+the runtime source digest in its execution profile.
+
+In `vllm-bf16-gdn-release.GDI3F4` on `llm-60`, `bash legacy.sh` runs
+both reopens. `python3 verify-legacy.py` checks the previous checkpoint
+digest, output rows and cross-profile refusal.
+[Native checkpoint identity, workers and refusal](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-bf16-gdn-sum-recovery-20261205.json)
