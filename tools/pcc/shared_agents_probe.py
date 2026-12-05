@@ -12,7 +12,7 @@ from time import monotonic
 from urllib.request import Request, urlopen
 
 import regex as re
-from long_context_probe import gpu_memory_mib
+from long_context_probe import answer_fields, gpu_memory_mib
 from probe import write_json
 from serve_text import open_server, server_parser
 from tools.qwen4_tokenizer import Qwen4Tokenizer
@@ -108,14 +108,16 @@ def run(args, server, key, model):
         assert json_request(f"/cow/head?branch={label}")["tip"] == sid
         counters = complete["answer"]["counter_deltas"]
         assert counters["forward_tokens"] == len(suffix) + len(tokens)
-        answer = tokenizer.decode(tokens)
+        fields = answer_fields(tokenizer, tokens)
         return dict(
             branch=label,
             snapshot=sid,
             suffix=suffix,
             tokens=tokens,
-            answer=answer,
-            retrieved=bool(re.search(rf"(?<!\d){CODES[label]}(?!\d)", answer)),
+            **fields,
+            retrieved=bool(
+                re.search(rf"(?<!\d){CODES[label]}(?!\d)", fields["visible_answer"])
+            ),
             start=started,
             end=end,
             ttft_ms=(times[0] - started) * 1000,

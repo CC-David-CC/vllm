@@ -7,6 +7,7 @@ import hashlib
 import json
 import subprocess
 import time
+from bisect import bisect_right
 from contextlib import closing
 from pathlib import Path
 
@@ -14,6 +15,7 @@ import regex as re
 from branch_model_probe import row_digest
 from context_time_travel.store import InvalidOperation
 from probe import write_json
+from tools.qwen4_tokenizer import Qwen4Tokenizer
 
 from vllm.entrypoints.pcc.backend import PCCBackend
 from vllm.entrypoints.pcc.model import PCCBranchingModel
@@ -35,8 +37,8 @@ def gpu_memory_mib():
 
 def retrieval(text):
     # Count a label paired with its own code, including Markdown tables and lists.
-    fields = "|".join([*CODES, *CODES.values()])
-    words = list(re.finditer(rf"\b({fields})\b", text, re.IGNORECASE))
+    labels = "|".join(CODES)
+    words = list(re.finditer(rf"\b({labels}|[0-9]{{4}})\b", text, re.IGNORECASE))
     return {
         label: any(
             a.group().casefold() == label.casefold()
@@ -46,6 +48,83 @@ def retrieval(text):
         )
         for label, code in CODES.items()
     }
+
+
+def answer_fields(tokenizer, tokens):
+    raw = tokenizer.decode(tokens)
+    try:
+        parsed = tokenizer.parse_assistant_response_ids(tokens)
+    except ValueError as exc:
+        return dict(answer=raw, visible_answer="", answer_error=str(exc))
+    return dict(answer=raw, visible_answer=parsed["content"] or "", answer_error=None)
+
+
+def fixture_positions(tokenizer, prefix):
+    prompt, offsets = tokenizer.encoding.decode_with_offsets(prefix)
+    question = "List the three inspection codes for Orchard, Cape, and Basin"
+    if prompt.count(question) != 1:
+        raise ValueError("Expected the three-code retrieval question once")
+    question_start = prompt.index(question)
+    question_token = bisect_right(offsets, question_start) - 1
+    locations = {}
+    for label, code in CODES.items():
+        hits = list(re.finditer(rf"\b{code}\b", prompt))
+        if len(hits) != 1 or hits[0].end() > question_start:
+            raise ValueError(f"Expected exactly one {label} code before the question")
+        match = hits[0]
+        if not prompt.endswith(f"The label {label} uses the code ", 0, match.start()):
+            raise ValueError(f"Fixture assigns {code} to a different label")
+        start = bisect_right(offsets, match.start()) - 1
+        stop = bisect_right(offsets, match.end() - 1)
+        locations[label] = dict(
+            code=code,
+            start=start,
+            stop=stop,
+            tokens_before_question=question_token - stop,
+        )
+
+    return dict(question_token=question_token, codes=locations)
+
+
+def verify_retrieval(args, tokenizer, prefix, prefix_hash):
+    positions = fixture_positions(tokenizer, prefix)
+    warm, cold = (
+        json.loads((args.output / f"{mode}.json").read_bytes())
+        for mode in ("capture", "reopen")
+    )
+    assert warm["worker"] != cold["worker"] and cold["cold_prefix_forwards"] == 0
+    assert warm["warm_prefix_forwards"] == len(prefix)
+    for key in ("snapshot", "execution_profile_id", "saved_row"):
+        assert warm[key] == cold[key]
+    for record in (warm, cold):
+        assert record["capacity"] == args.capacity
+        assert record["prefix_tokens"] == len(prefix)
+        assert record["prefix_sha256"] == prefix_hash
+        assert record["continuation"]["committed"] == OUTPUT_BUDGET
+        assert record["continuation"]["next_position_refused"]
+    a, b = warm["continuation"], cold["continuation"]
+    assert len(a["tokens"]) == OUTPUT_BUDGET and a["tokens"] == b["tokens"]
+    assert a["terminal_row"] == b["terminal_row"]
+    fields = answer_fields(tokenizer, a["tokens"])
+    assert fields["answer"] == a["answer"] == b["answer"]
+    result = dict(
+        prefix_sha256=prefix_hash,
+        prefix_tokens=len(prefix),
+        **positions,
+        tokenizer_sha256=tokenizer.input_sha256,
+        source_worker=warm["worker"],
+        fresh_worker=cold["worker"],
+        snapshot=warm["snapshot"],
+        terminal_row=a["terminal_row"],
+        answer_sha256=hashlib.sha256(fields["answer"].encode()).hexdigest(),
+        visible_sha256=hashlib.sha256(fields["visible_answer"].encode()).hexdigest(),
+        answer_error=fields["answer_error"],
+        retrieval=retrieval(fields["visible_answer"]),
+    )
+    write_json(args.output / "verified-retrieval.json", result)
+    assert result["answer_error"] is None and all(result["retrieval"].values()), (
+        "Visible retrieval failed"
+    )
 
 
 def check_full_row(row):
@@ -66,7 +145,7 @@ def prefill(model, prefix, chunk):
     return snapshot, receipt
 
 
-def continue_to_capacity(model, snapshot, capacity):
+def continue_to_capacity(model, snapshot, capacity, tokenizer):
     backend = model.backend
     before = backend.work_counters()
     start = time.monotonic()
@@ -76,9 +155,7 @@ def continue_to_capacity(model, snapshot, capacity):
     assert len(turn.token_ids) == OUTPUT_BUDGET
     assert after["forward_tokens"] - before["forward_tokens"] == OUTPUT_BUDGET
     assert model.consumed(turn.snapshot_id) == capacity
-    text = b"".join(backend.piece(token) for token in turn.token_ids).decode(
-        "utf-8", errors="replace"
-    )
+    fields = answer_fields(tokenizer, turn.token_ids)
     try:
         model.generate_turn(turn.snapshot_id, 1)
     except InvalidOperation as exc:
@@ -90,8 +167,8 @@ def continue_to_capacity(model, snapshot, capacity):
     return dict(
         tokens=list(turn.token_ids),
         terminal_row=check_full_row(turn.logits),
-        answer=text,
-        retrieval=retrieval(text),
+        **fields,
+        retrieval=retrieval(fields["visible_answer"]),
         next_position_refused=True,
         committed=OUTPUT_BUDGET,
         seconds=elapsed,
@@ -164,7 +241,9 @@ def run(args, backend, prefix, prefix_hash):
             restore_seconds=time.monotonic() - begin,
             cold_prefix_forwards=0,
         )
-    receipt["continuation"] = continue_to_capacity(model, snapshot, args.capacity)
+    receipt["continuation"] = continue_to_capacity(
+        model, snapshot, args.capacity, Qwen4Tokenizer(args.model)
+    )
     write_json(out / f"{args.mode}.json", receipt)
     if args.mode == "reopen":
         for key in ("tokens", "terminal_row", "retrieval"):
@@ -174,14 +253,14 @@ def run(args, backend, prefix, prefix_hash):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("capacity", "capture", "reopen"))
+    parser.add_argument("mode", choices=("capacity", "capture", "reopen", "verify"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--prefix-ids", type=Path, required=True)
     parser.add_argument("--capacity", type=int, default=FULL_CAPACITY)
     parser.add_argument("--prefill-chunk", type=int, default=1024)
     parser.add_argument("--reference-grouped-qsa", action="store_true")
-    parser.add_argument("--kv-cache-dtype", choices=("auto", "nvfp4"), required=True)
+    parser.add_argument("--kv-cache-dtype", choices=("auto", "nvfp4"))
     parser.add_argument("--resident-cache-bytes", type=int, default=32 * 1024**3)
     args = parser.parse_args()
     raw = args.prefix_ids.read_bytes()
@@ -193,6 +272,11 @@ def main():
         parser.error(
             "The prefix must match the reserved output and million-token fixture"
         )
+    if args.mode == "verify":
+        verify_retrieval(args, Qwen4Tokenizer(args.model), prefix, prefix_hash)
+        return
+    if args.kv_cache_dtype is None:
+        parser.error("GPU runs require --kv-cache-dtype")
     args.output.mkdir(parents=True, exist_ok=True)
     with closing(
         PCCBackend(
