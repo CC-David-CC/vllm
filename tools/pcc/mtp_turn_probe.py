@@ -118,11 +118,18 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--mtp-depth", type=int, choices=range(1, 4), required=True)
+    parser.add_argument("--reference-gdn-sum", action="store_true")
     parser.add_argument("--oracles", type=Path, nargs="+", required=True)
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
     with closing(
-        PCCBackend(args.model, 2071, trust_remote_code=True, mtp_depth=args.mtp_depth)
+        PCCBackend(
+            args.model,
+            2071,
+            trust_remote_code=True,
+            mtp_depth=args.mtp_depth,
+            reference_gdn_sum=args.reference_gdn_sum,
+        )
     ) as backend:
         run(args, backend)
 
