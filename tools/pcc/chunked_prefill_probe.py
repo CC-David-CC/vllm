@@ -101,6 +101,8 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--capacity", type=int, required=True)
     parser.add_argument("--prefill-chunk", type=int, required=True)
+    parser.add_argument("--kv-cache-dtype", choices=("auto", "nvfp4"))
+    parser.add_argument("--reference-grouped-qsa", action="store_true")
     parser.add_argument("--oracles", type=Path, nargs="+", required=True)
     args = parser.parse_args()
     args.output.mkdir(exist_ok=True)
@@ -110,6 +112,8 @@ def main():
             args.capacity,
             trust_remote_code=True,
             prefill_chunk=args.prefill_chunk,
+            kv_cache_dtype=args.kv_cache_dtype,
+            reference_grouped_qsa=args.reference_grouped_qsa,
         )
     ) as backend:
         run(args, backend)
