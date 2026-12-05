@@ -464,3 +464,19 @@ the source at `cc91a59dd`. Each independent row and both native sequences were r
 back from their saved tensors. This comparison covers incremental BF16
 arithmetic. The compiled FP8 profile is evaluated separately in check-in 04.
 [Measured tensors, diagnostic source hashes and all six rows](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-bf16-cached-gdn-reduction-20261205.json)
+
+Select `--reference-gdn-sum` with the reference text service or pass
+`reference_gdn_sum=True` to `PCCBackend` to use the measured key-axis
+reduction during cached decode. The worker binds
+`gdn_decode_reduction=torch-key-axis-sum-v1` to its checkpoint profile.
+The raw numerical probe accepts the flag with `--reference-arithmetic`.
+
+On the integrated engine at `6758fe9cf`, both 67- and 2,055-token
+prefills matched independent Torch exactly. In fresh processes both
+checkpoints reopened with zero prefix forwards. The saved rows, all eight
+following rows and all nine greedy IDs matched standalone vLLM generation.
+At 2,055 tokens, the five cached decode rows also matched the independently
+saved full-vocabulary rows above byte for byte. On `llm-60`, the
+`vllm-bf16-gdn-release.GDI3F4` directory contains `release.sh` and
+`verify.py`, which reads the raw checkpoints and continuation tensors.
+[Runtime profile and full-row readback](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-bf16-gdn-sum-recovery-20261205.json)

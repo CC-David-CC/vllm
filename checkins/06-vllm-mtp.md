@@ -304,3 +304,26 @@ bash boundary-06.sh
 ```
 
 [Service, grammar and page receipts](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-mtp-service-20261205.json)
+
+## BF16 cached GDN reduction
+
+With `--reference-gdn-sum`, the official BF16 worker at `6758fe9cf`
+matched its corrected depth-zero public target on the 67- and 2,055-token
+fixtures at each speculative depth. Every arm checked nine full rows and
+a turn interrupted after two tokens. Each new process restored the
+interrupted row with zero prefix forwards, committed the same next six
+IDs and matched the uninterrupted terminal row and controller. Extra
+target positions verified during speculation are included in the counts.
+
+| Depth | Target forwards for six committed tokens after the 67-token fixture's cut | Target forwards after the 2,055-token fixture's cut |
+| ---: | ---: | ---: |
+| 1 | 10 | 7 |
+| 2 | 13 | 8 |
+| 3 | 17 | 10 |
+
+On `llm-60`, run `tools/pcc/mtp_turn_probe.py` in `capture` and
+`reopen` modes with `--reference-gdn-sum`, the depth and the depth-zero
+public oracles recorded in `vllm-bf16-gdn-release.GDI3F4/release.sh`.
+A separate SHA-256 readback checked the six stored payloads and
+interrupted frontier rows against the depth-zero oracles.
+[Per-depth restart and continuation evidence](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-bf16-gdn-sum-recovery-20261205.json)
