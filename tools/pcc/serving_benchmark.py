@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 from time import perf_counter
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from branchwrite_text_probe import frontier, service
@@ -26,7 +27,11 @@ def benchmark(directory, model, ready, key, depth, limit):
 
     def request(path, body):
         req = Request(url + path, data=json.dumps(body).encode(), headers=headers)
-        return urlopen(req, timeout=600)
+        try:
+            return urlopen(req, timeout=600)
+        except HTTPError as exc:
+            detail = exc.read().decode(errors="replace")
+            raise RuntimeError(f"{path} returned HTTP {exc.code}: {detail}") from exc
 
     roots = []
     for idx, ids in enumerate(prompts):
@@ -102,8 +107,6 @@ def benchmark(directory, model, ready, key, depth, limit):
                         dict(
                             name=name,
                             snapshot=roots[idx],
-                            source_branch=f"prompt-{idx}",
-                            operation_id=name,
                         ),
                     ) as response:
                         response.read()
