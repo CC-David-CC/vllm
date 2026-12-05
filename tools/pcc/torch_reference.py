@@ -197,14 +197,15 @@ def nvfp4_cache_values(values):
 
 @torch.inference_mode()
 def reference_logits(
-    model, manifest, *, image=None, modality="image", prefill_chunk=None
+    model, manifest, *, image=None, modality="image", batch_sizes=None
 ):
-    if prefill_chunk is not None and (
-        type(prefill_chunk) is not int or prefill_chunk <= 0 or image is not None
+    if batch_sizes is not None and (
+        not batch_sizes
+        or image is not None
+        or any(type(n) is not int or n <= 0 for n in batch_sizes)
+        or sum(batch_sizes) != len(manifest["prefix"])
     ):
-        raise ValueError(
-            "Chunked independent prefill requires text and a positive chunk size"
-        )
+        raise ValueError("Independent text batches must cover every consumed position")
     profile = manifest["profile"]
     config_json = json.loads((model / "config.json").read_text())
     fp8 = "quantization_config" in config_json
@@ -260,7 +261,12 @@ def reference_logits(
     with ExitStack() as stack:
         # Always execute the Transformers PyTorch fallbacks, including on hosts
         # with optional fused convolution or linear-attention packages installed.
-        for name in ("torch_chunk_gated_delta_rule", "causal_conv1d_fn"):
+        for name in (
+            "torch_chunk_gated_delta_rule",
+            "causal_conv1d_fn",
+            "torch_recurrent_gated_delta_rule",
+            "causal_conv1d_update",
+        ):
             stack.enter_context(
                 patch.object(hf, name, inspect.unwrap(getattr(hf, name)))
             )
@@ -309,7 +315,7 @@ def reference_logits(
             if layer.layer_type == "indexed_attention":
                 indexer = layer.self_attn.indexer
                 indexer.forward = partial(indexer_mask, indexer, dtype=index_dtype)
-            if prefill_chunk is None:
+            if batch_sizes is None:
                 hidden = layer(
                     hidden,
                     position_embeddings=rotary,
@@ -321,8 +327,9 @@ def reference_logits(
                 # the entire prefix. Process every chunk before releasing the layer.
                 cache = hf.DynamicCache(config=config)
                 parts = []
-                for start in range(0, count, prefill_chunk):
-                    end = min(count, start + prefill_chunk)
+                start = 0
+                for length in batch_sizes:
+                    end = start + length
                     parts.append(
                         layer(
                             hidden[:, start:end],
@@ -332,6 +339,7 @@ def reference_logits(
                             cache=cache,
                         )
                     )
+                    start = end
                 hidden = torch.cat(parts, dim=1)
                 del parts, cache
             del layer
@@ -387,11 +395,20 @@ def main():
             args.embedding, binding, config.text_config.hidden_size, len(prefix)
         )
         image = (binding["offset"], matrix, positions)
+    batch_sizes = None
+    if args.prefill_chunk is not None:
+        if args.prefill_chunk <= 0:
+            parser.error("The prefill chunk must be positive")
+        length = len(manifest["prefix"])
+        batch_sizes = [
+            min(args.prefill_chunk, length - i)
+            for i in range(0, length, args.prefill_chunk)
+        ]
     reference = reference_logits(
         args.model,
         manifest,
         image=image,
-        prefill_chunk=args.prefill_chunk,
+        batch_sizes=batch_sizes,
         modality=binding.get("modality", "image") if binding else "image",
     )
     if reference.shape != measured.shape:
@@ -422,11 +439,8 @@ def main():
         "vllm_sha256": digest(measured),
         "torch_sha256": digest(reference),
     }
-    if args.prefill_chunk is not None:
-        report["prefill_batch_sizes"] = [
-            min(args.prefill_chunk, len(manifest["prefix"]) - i)
-            for i in range(0, len(manifest["prefix"]), args.prefill_chunk)
-        ]
+    if batch_sizes is not None:
+        report["prefill_batch_sizes"] = batch_sizes
     args.output.mkdir(parents=True, exist_ok=True)
     save_file({"logits": reference}, args.output / "torch-frontier.safetensors")
     result = json.dumps(report, indent=2)
