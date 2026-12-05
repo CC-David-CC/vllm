@@ -1,9 +1,56 @@
 # 08 Million-position retrieval and four agents
 
-Four authenticated branches retrieved their assigned answers from one
-16,384-token prefix with measured physical sharing and zero prefix replay.
-A separate 4,096-position retrieval survived a fresh-process disk restart.
-Full 1,048,576-position retrieval and cold restart remain open.
+The official FP8 model passed million-position retrieval and fresh-process
+disk recovery on `llm-60`. Four authenticated branches separately retrieved
+their assigned answers from one physically shared 16,384-token prefix with
+zero prefix replay.
+
+## Full-length disk recovery
+
+On one RTX PRO 6000 Blackwell, vLLM `54466e688` and PCC `daeaf47da`
+used FP32 expert block scales, NVFP4 attention KV, an E4M3 indexer,
+grouped reference attention and MTP off. Worker 1697425 consumed
+1,048,064 prompt tokens in 256 batches, ending 512 tokens into a
+2,112-token attention page. It saved the branch, generated 512 tokens
+and refused the next position. The visible answer gave Orchard 6839,
+Cape 7413 and Basin 2951. They occurred separately near the beginning,
+middle and end of the prompt.
+
+| Operation | Elapsed seconds | Result |
+| --- | ---: | --- |
+| Prefill | 9,648.22 | 1,048,064 input forwards |
+| Publish checkpoint | 15.97 | 6,491,719,016 bytes |
+| Generate from the resident prefix | 132.30 | 512 tokens, 3.87 tokens/s |
+| Restore in fresh worker 1815820 after engine startup | 9.21 | 0 prefix forwards |
+| Generate from the restored prefix | 103.69 | Same 512 tokens, 4.94 tokens/s |
+
+Both workers returned identical SHA-256 digests for the complete
+248,320-logit rows at the saved and terminal positions. The independent
+verifier checked the entire stored token history, native tensor digests
+and controller state. The saved controller selected the original first
+token from the stored row. Applying the 512 committed IDs reproduced
+the terminal controller and snapshot.
+
+After capture, file-specific eviction left zero checkpoint pages resident
+in the Linux file cache. The fresh PCC process
+opened the recorded inode and was charged 6,491,721,728 bytes of storage
+reads across the file open and close. A separate direct read from NVMe
+also reproduced the full payload and frontier hashes. The original and
+restored runs used the same execution profile. Independent Torch
+comparisons on this profile cover the shorter fixtures below.
+
+The last 261,632 input positions took 4,181.90 s, or 62.56 tokens/s.
+Native PCC on the same input IDs with FP16 attention KV took 2,394.93 s
+in its recorded forwards, or 109.24 tokens/s. During that vLLM interval
+159 machine-wide samples recorded 87,711–97,303 MiB of GPU memory in use
+and at least 34,333 MiB of available host RAM.
+
+On `llm-60`, the million stage of `vllm-balanced-million.Dpd56p/run.sh`
+invokes `tools/pcc/long_context_probe.py capture` and `reopen`.
+`vllm-cold-file-watch.S1ShUf/observe-full.sh` observed the actual file
+read. The receipt includes the full commands, profile, process identities,
+row and payload digests, and separate four-client timings.
+[Million-position GPU, disk and agent receipts](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-million-context-cold-nvme-20261205.json)
 
 ## Bounded prefill
 
