@@ -82,7 +82,7 @@ def profile(runner):
             else {}
         ),
         **(
-            {"qsa_kernel": "torch-grouped-kv-v1"}
+            {"qsa_kernel": "torch-grouped-kv-balanced-v2"}
             if vllm_config.additional_config.get("qwen4_reference_grouped_qsa")
             else {}
         ),

@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
     dequantize_to_dtype,
 )
 from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
 
@@ -510,6 +511,9 @@ class ReferenceQSA(Qwen4ExpQSAAttention):
         group = self.indexer.compress_ratio
         # Bound the temporary dense attention scores for large prefill chunks.
         query_chunk = max(1, (1 << 27) // (end * self.num_heads))
+        if self.grouped_qsa:
+            # Small final GEMMs can change BF16 logits. Balance the bounded slices.
+            query_chunk = cdiv(size, cdiv(size, query_chunk))
         outputs = []
         for start in range(0, size, query_chunk):
             chunk = slice(start, start + query_chunk)

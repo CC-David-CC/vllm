@@ -13,6 +13,7 @@ import torch
 
 from vllm import SamplingParams, __version__
 from vllm.config.utils import hash_config
+from vllm.logger import init_logger
 from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 from vllm.v1.core.kv_cache_snapshot import ResidentKVSnapshot
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
@@ -38,6 +39,8 @@ from .state import (
     zero_private_pages,
 )
 from .turn import NativeTurn
+
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -396,6 +399,11 @@ class PCCWorker:
                     prefill=True,
                     new_blocks=new_blocks,
                     partial_prefill=start + len(tokens) < len(ids),
+                )
+                logger.debug(
+                    "PCC prefill consumed %d of %d input tokens",
+                    start + len(tokens),
+                    len(ids),
                 )
             return frontier
 
