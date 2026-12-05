@@ -369,6 +369,15 @@ to reasoning. The receipt includes the original output hashes and the
 commands for both sets of checks.
 [Direct reads, agent answers and controls](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-direct-checkpoint-and-agent-answers-20261205.json)
 
+At `de81b5f3c` the verifier reconstructed the PCC greedy controller from
+the original prompt and the official tokenizer's two end markers. On all
+three 4,096-position pilots, the saved row selected token 248068 from
+248,318 eligible IDs. Replaying the 512 recorded output IDs reproduced
+each pilot's stored terminal controller and history. The verifier rejected
+a changed first output ID, a policy restricted to one ID and a store
+missing the terminal object.
+[Saved rows, controller digests and replay command](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-durable-turn-controllers-20261205.json)
+
 ## Prefill timing through position 786,432
 
 Both engines ran on `llm-60` with the official FP8 weights, the E4M3
