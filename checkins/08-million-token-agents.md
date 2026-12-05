@@ -338,3 +338,24 @@ native timing was 6.72 s for 512 outputs and 8.10 s for cold restore.
 That worker used FP16 attention KV and an FP8 indexer. The vLLM million
 run uses NVFP4 attention KV and has its own retrieval and recovery gates.
 [Payload controls and full-length native comparison](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-long-payload-and-retrieval-controls-20261205.json)
+
+## Prefill timing through position 262,144
+
+Both engines ran on `llm-60` with the official FP8 weights, the E4M3
+indexer and the same canonical million-position input IDs. The table
+counts newly consumed input positions. Native PCC used FP16 attention
+KV and internal prefill groups of 32. vLLM used NVFP4 attention KV and
+4,096-token batches.
+
+| Positions already consumed | Positions at end | Native PCC input tokens/s | vLLM input tokens/s |
+| ---: | ---: | ---: | ---: |
+| 16,384 | 65,536 | 164.94 | 313.98 |
+| 65,536 | 131,072 | 158.03 | 280.81 |
+| 131,072 | 262,144 | 149.87 | 230.56 |
+
+The vLLM timer uses worker timestamps for completed batches. The native
+timer sums the recorded forward time for the same input positions,
+excluding intermediate checkpoint writes. The intervals exclude model
+startup and generation. On the GPU host, run
+`python3 compare-prefill-intervals.py` in `vllm-balanced-million.Dpd56p`.
+[Measured intervals, worker identity and log digests](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-strata-prefill-262144-20261205.json)
