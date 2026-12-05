@@ -231,3 +231,26 @@ the engine at `cc91a59dd`. On `llm-60`, `bash run.sh` in the receipt's
 both native and both independent Torch tensors. The integrated long
 kernel at `ceaf01dd2` binds the query partition to its execution identity.
 [GPU results, trace and full-row digests](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-balanced-attention-4099-20261205.json)
+
+## Fresh-process recovery with balanced attention
+
+At `54466e688`, all four single-batch prompts below matched independent
+Torch across all 248,320 logits. Each new GPU worker reopened the saved
+row with zero prefix forwards. Its eight subsequent rows and generated
+IDs matched both the original process and a separate ordinary vLLM
+generation. The readback verified each raw checkpoint and hashed the
+stored rows from capture and restart.
+
+| FP8 weight checkpoint, E4M3 indexer | Prompt tokens | Maximum error | RMS error | Matching public rows |
+| --- | ---: | ---: | ---: | ---: |
+| NVFP4 attention KV | 67 | 0 | 0 | 9 |
+| NVFP4 attention KV | 2,055 | 0 | 0 | 9 |
+| NVFP4 attention KV | 4,099 | 0 | 0 | 9 |
+| BF16 attention KV | 4,099 | 0 | 0 | 9 |
+
+The worker used FP32 expert scales, MTP off and
+`--reference-arithmetic --reference-grouped-qsa`. On `llm-60`, the
+`qualify` calls in `vllm-balanced-million.Dpd56p/run.sh` run capture,
+independent Torch, reopen and public generation. The receipt includes the
+commands, workers and vocabulary row hashes for each case.
+[Verified public and fresh-process rows](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-balanced-qsa-public-recovery-20261205.json)
