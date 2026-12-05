@@ -3,12 +3,31 @@
 
 from unittest.mock import patch
 
+import pytest
 import torch
 from torch_reference import indexer_mask, nvfp4_cache_values
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
+from vllm.models.qwen4_exp.nvidia.reference_arithmetic import _expand_nvfp4_kv
 from vllm.utils.torch_utils import set_default_torch_dtype
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_reference_reads_packed_keys_values_and_per_group_scales(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    codes = torch.arange(16, device=device, dtype=torch.uint8)
+    byte_pairs = codes[::2] | (codes[1::2] << 4)
+    data = byte_pairs.expand(3, 2, 2, 2, -1)
+    scales = torch.arange(1, 25, device=device).view(3, 2, 2, 2)
+    scales = scales.to(torch.float8_e4m3fn)
+    packed = torch.cat((data.flatten(-2), scales.view(torch.uint8)), -1).flatten(-2)
+    grid = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
+    values = torch.cat((grid, -grid))
+    expected = (values * scales.float().unsqueeze(-1)).flatten(-3).bfloat16()
+    actual = _expand_nvfp4_kv(packed, 32, torch.bfloat16, torch.ones(1, device=device))
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 def test_nvfp4_cache_midpoint_ties_choose_even_with_one_scale_per_group():

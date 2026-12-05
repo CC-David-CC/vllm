@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"))
     parser.add_argument("--two-frame-video", action="store_true")
     parser.add_argument("--mtp-depth", type=int, choices=range(4), default=0)
+    parser.add_argument("--kv-cache-dtype", choices=("auto", "nvfp4"))
+    parser.add_argument("--indexer-kv-dtype", choices=("auto", "fp8"))
     parser.add_argument("--trust-remote-code", action="store_true")
     args = parser.parse_args()
     key = os.environ.get("PCC_API_KEY")
@@ -65,6 +67,8 @@ def main():
             images=args.vision_config is not None,
             two_frame_video=args.two_frame_video,
             mtp_depth=args.mtp_depth,
+            kv_cache_dtype=args.kv_cache_dtype,
+            indexer_kv_dtype=args.indexer_kv_dtype,
         )
         try:
             model = PCCBranchingModel(args.store, backend, backend.profile)

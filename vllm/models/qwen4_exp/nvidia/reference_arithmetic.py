@@ -15,6 +15,9 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    dequantize_to_dtype,
+)
 from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
@@ -375,10 +378,23 @@ def _indexer_rope(embedding, positions, tensor):
     return _rotate(tensor, *_rotary_factors(embedding, positions, tensor.dtype))
 
 
+def _expand_nvfp4_kv(rows, head_dim, dtype, unit_scale):
+    packed = rows.reshape(-1, head_dim // 2 + head_dim // 16)
+    codes, scales = packed.split((head_dim // 2, head_dim // 16), dim=-1)
+    expanded = dequantize_to_dtype(
+        codes.contiguous(), scales, unit_scale, dtype, swizzle=False
+    )
+    return expanded.reshape(*rows.shape[:-1], 2 * head_dim)
+
+
 class ReferenceQSA(Qwen4ExpQSAAttention):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.use_fused_qsa_prepare = False
+        if self.impl.is_nvfp4:
+            self.register_buffer(
+                "kv_unit_scale", torch.ones(1, dtype=torch.float32), persistent=False
+            )
         mm = kwargs["vllm_config"].model_config.multimodal_config
         self.multimodal_positions = mm is not None and not mm.language_model_only
         if self.multimodal_positions:
@@ -439,6 +455,10 @@ class ReferenceQSA(Qwen4ExpQSAAttention):
         page_ids = torch.where(valid, page_ids, 0)
         rows = pages[page_ids, offsets % pages.size(1)]
         rows = torch.where(valid[:, None, None], rows, 0)
+        if self.impl.is_nvfp4:
+            rows = _expand_nvfp4_kv(
+                rows, self.head_dim, query.dtype, self.kv_unit_scale
+            )
         keys, values = rows.split(self.head_dim, -1)
         repeat = self.num_heads // self.num_kv_heads
         keys = keys.transpose(0, 1).repeat_interleave(repeat, 0)
@@ -516,12 +536,12 @@ class ReferenceDecoderLayer(Qwen4ExpDecoderLayer):
     def validate_config(config: VllmConfig) -> None:
         if (
             config.model_config.dtype != torch.bfloat16
-            or config.cache_config.cache_dtype != "auto"
+            or config.cache_config.cache_dtype not in ("auto", "nvfp4")
             or config.attention_config.indexer_kv_dtype not in ("auto", "fp8")
         ):
             raise ValueError(
                 "Qwen4 reference arithmetic requires BF16 activations, "
-                "BF16 attention KV and a BF16 or E4M3 indexer"
+                "BF16 or NVFP4 attention KV and a BF16 or E4M3 indexer"
             )
         quant = config.quant_config
         if quant is not None:

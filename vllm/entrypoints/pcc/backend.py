@@ -12,7 +12,7 @@ import weakref
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import vllm
 from vllm import LLM, envs
@@ -71,6 +71,8 @@ class PCCBackend:
         images: bool = False,
         two_frame_video: bool = False,
         mtp_depth: int = 0,
+        kv_cache_dtype: Literal["auto", "nvfp4"] | None = None,
+        indexer_kv_dtype: Literal["auto", "fp8"] | None = None,
     ):
         from context_time_travel.execution_receipt import (
             DIRECT_RESUME_CONTRACT,
@@ -97,15 +99,21 @@ class PCCBackend:
         config = json.loads((model / "config.json").read_text())
         self._video_token_id = config["video_token_id"] if two_frame_video else None
         fp8 = "quantization_config" in config
+        if kv_cache_dtype is None:
+            kv_cache_dtype = "auto" if reference else "nvfp4"
+        if indexer_kv_dtype is None:
+            indexer_kv_dtype = "fp8" if fp8 else "auto"
         if not reference and not (
             config.get("quantization_config", {}).get("quant_method") == "fp8"
             and current_platform.is_cuda()
             and current_platform.is_device_capability(120)
             and envs.VLLM_USE_DEEP_GEMM_E8M0
+            and kv_cache_dtype == "nvfp4"
+            and indexer_kv_dtype == "fp8"
         ):
             raise ValueError(
                 "The Blackwell FP8 profile requires FP8 weights, SM120 and "
-                "VLLM_USE_DEEP_GEMM_E8M0=1"
+                "VLLM_USE_DEEP_GEMM_E8M0=1 with NVFP4 KV and an FP8 indexer"
             )
         self._text = config["text_config"]
         self._capacity = capacity
@@ -143,8 +151,8 @@ class PCCBackend:
             moe_backend="triton" if reference else "auto",
             gdn_prefill_backend="triton" if reference else None,
             sparse_indexer_topk_backend="torch",
-            kv_cache_dtype="auto" if reference else "nvfp4",
-            attention_config={"indexer_kv_dtype": "fp8" if fp8 else "auto"},
+            kv_cache_dtype=kv_cache_dtype,
+            attention_config={"indexer_kv_dtype": indexer_kv_dtype},
             engram_config={"disk_offload": not fp8, "cpu_offload": False},
             additional_config={"qwen4_reference_arithmetic": reference},
             worker_extension_cls=f"{PCCWorker.__module__}.{PCCWorker.__qualname__}",

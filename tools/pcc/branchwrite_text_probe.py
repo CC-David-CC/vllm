@@ -36,6 +36,8 @@ def service(
     vision_config=None,
     two_frame_video=False,
     mtp_depth=0,
+    kv_cache_dtype=None,
+    indexer_kv_dtype=None,
 ):
     log = directory / (stage + ".log")
     args = [
@@ -53,6 +55,10 @@ def service(
     ]
     if mtp_depth:
         args.extend(["--mtp-depth", str(mtp_depth)])
+    if kv_cache_dtype is not None:
+        args.extend(["--kv-cache-dtype", kv_cache_dtype])
+    if indexer_kv_dtype is not None:
+        args.extend(["--indexer-kv-dtype", indexer_kv_dtype])
     if grammar_store is not None:
         args.extend(["--grammar-store", str(grammar_store)])
     if reasoning_effort is not None:
