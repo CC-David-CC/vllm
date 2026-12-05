@@ -74,7 +74,7 @@ def profile(runner):
                 "qwen4_reference_arithmetic": (
                     "exact-shape-image-rope-v1"
                     if mm is not None and not mm.language_model_only
-                    else "exact-shape-v1"
+                    else "exact-shape-text-indexer-rope-v1"
                 )
             }
             if vllm_config.additional_config.get("qwen4_reference_arithmetic")

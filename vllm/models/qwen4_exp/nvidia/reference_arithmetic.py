@@ -397,8 +397,7 @@ class ReferenceQSA(Qwen4ExpQSAAttention):
             )
         mm = kwargs["vllm_config"].model_config.multimodal_config
         self.multimodal_positions = mm is not None and not mm.language_model_only
-        if self.multimodal_positions:
-            self.indexer.apply_rope = _indexer_rope
+        self.indexer.apply_rope = _indexer_rope
 
     def forward(self, positions, hidden_states):
         metadata = get_forward_context().attn_metadata
