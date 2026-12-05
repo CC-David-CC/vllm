@@ -5,6 +5,7 @@
 import argparse
 import hashlib
 import json
+import struct
 import subprocess
 import time
 from bisect import bisect_right
@@ -13,9 +14,10 @@ from pathlib import Path
 
 import regex as re
 from branch_model_probe import row_digest
+from context_time_travel import controller
 from context_time_travel.checkpoint_cache import validate_manifest
 from context_time_travel.execution_receipt import validate_direct_schedule
-from context_time_travel.store import InvalidOperation, Store
+from context_time_travel.store import InvalidOperation, Store, _json_bytes
 from probe import write_json
 from tools.qwen4_tokenizer import Qwen4Tokenizer
 
@@ -138,6 +140,43 @@ def verify_saved_frontier(directory, warm, prefix):
     )
 
 
+def verify_saved_turn(directory, warm, prefix, tokenizer, checkpoint):
+    store = Store(directory / "store")
+    sid = warm["snapshot"]
+    parent = store.get_snapshot(sid)
+    excluded = {tokenizer.special_tokens[t] for t in ("<|im_end|>", "<|endoftext|>")}
+    assert sorted(excluded) == warm["excluded_eog"]
+    allowed = [i for i in range(VOCAB_SIZE) if i not in excluded]
+    start = controller.start(
+        {"temperature": 0, "allowed": allowed}, "long-retrieval", prefix, VOCAB_SIZE
+    )
+    assert parent["controller"] == start, "Saved retrieval policy or history changed"
+    path = store.root / "checkpoints" / (checkpoint["payload_sha256"] + ".state")
+    with path.open("rb") as f:
+        f.seek(-4 * VOCAB_SIZE, 2)
+        raw = f.read()
+    assert hashlib.sha256(raw).hexdigest() == checkpoint["saved_row"]
+    first, decoder = controller.choose(struct.unpack(f"<{VOCAB_SIZE}f", raw), start)
+    tokens = warm["continuation"]["tokens"]
+    assert tokens[0] == first, "First output differs from the saved greedy frontier"
+    assert all(
+        type(t) is int and 0 <= t < VOCAB_SIZE and t not in excluded for t in tokens
+    )
+    terminal = controller.consume_many(
+        decoder, ((token, tokenizer.token_bytes(token), False) for token in tokens)
+    )
+    expected = dict(parent, parent=sid, inputs=tokens, controller=terminal)
+    tip = hashlib.sha256(_json_bytes(expected)).hexdigest()
+    assert store.get_snapshot(tip) == expected
+    return dict(
+        first_token=first,
+        eligible_tokens=len(allowed),
+        terminal_snapshot=tip,
+        terminal_controller_sha256=hashlib.sha256(_json_bytes(terminal)).hexdigest(),
+        accepted_tokens=terminal["accepted_in_scope"],
+    )
+
+
 def verify_retrieval(args, tokenizer, prefix, prefix_hash):
     positions = fixture_positions(tokenizer, prefix)
     warm, cold = (
@@ -162,11 +201,13 @@ def verify_retrieval(args, tokenizer, prefix, prefix_hash):
     assert a["terminal_row"] == b["terminal_row"]
     fields = answer_fields(tokenizer, a["tokens"])
     assert fields["answer"] == a["answer"] == b["answer"]
+    checkpoint = verify_saved_frontier(args.output, warm, prefix)
     result = dict(
         prefix_sha256=prefix_hash,
         prefix_tokens=len(prefix),
         **positions,
-        checkpoint=verify_saved_frontier(args.output, warm, prefix),
+        checkpoint=checkpoint,
+        turn=verify_saved_turn(args.output, warm, prefix, tokenizer, checkpoint),
         tokenizer_sha256=tokenizer.input_sha256,
         source_worker=warm["worker"],
         fresh_worker=cold["worker"],
