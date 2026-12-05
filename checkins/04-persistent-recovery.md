@@ -495,6 +495,39 @@ in place of `routed_experts(...)` when `hidden_states.shape[0] > 1`.
 The scratch `reference_arithmetic.py` SHA-256 is
 `1e32461758c7e0cf1565f2418777719678e54c1619a227e4462608bded7abe97`.
 
+### DeepGEMM routed experts on identical inputs
+
+On the original 139.95 tokens/s compiled profile, a probe captured the actual
+hidden activations, eight selected experts, FP32 routing weights and BF16
+routed output for layers 0, 20 and 39. Both observed full-vocabulary rows
+reproduced the original compiled digests. The independent Torch expert
+calculation used the official FP8 weights and the same E8M0 scaling as the
+compiled engine.
+
+For both prompt lengths, Torch selected the same expert sets for every input
+position in all three sampled layers when given vLLM's hidden activations.
+The first comparison below holds those activations, expert IDs and routing
+weights fixed. The second holds Torch expert arithmetic fixed and switches
+from the recorded routing to its own router weights. Values describe BF16
+routed block outputs before the shared expert and residual addition.
+
+| Prompt tokens | Layer | Native vs Torch with identical routing, max / RMS | Routing change within Torch, max / RMS |
+| ---: | ---: | ---: | ---: |
+| 67 | 0 | 0.0004883 / 0.0000014 | 0.0039062 / 0.0001466 |
+| 67 | 20 | 0.0009766 / 0.0000027 | 0.0009766 / 0.0000902 |
+| 67 | 39 | 0.0039062 / 0.0000346 | 0.0312500 / 0.0010322 |
+| 2,055 | 0 | 0.0019531 / 0.0000118 | 0.0039062 / 0.0001364 |
+| 2,055 | 20 | 0.0009766 / 0.0000068 | 0.0009766 / 0.0000726 |
+| 2,055 | 39 | 0.0078125 / 0.0000402 | 0.0312500 / 0.0006685 |
+
+At 2,055 tokens the complete vocabulary still differed by 3.0 maximum and
+0.50864 RMS. These local comparisons span three of 40 layers and use the
+compiled worker's inputs. The first differing layer in independent
+end-to-end inference remains open. On `llm-60`, `bash diagnostic.sh`
+in `vllm-fast-expert-operands.uZ5EaR` under the check-in 04 work directory
+repeats the two captures and the independent comparisons.
+[Tensor hashes and per-layer results](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-deepgemm-operands-20261205.json)
+
 ### Faster single-token reference arithmetic
 
 Commit `1ded578b68fd18936064f245aaf0f491bd030ca3` records the existing
