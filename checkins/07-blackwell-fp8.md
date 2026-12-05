@@ -126,3 +126,31 @@ all 248,320 logits. These are prefill results. The corrected engine's
 complete cache, restart, public generation and serving measurements
 are in progress. The compiled DeepGEMM profile uses a separate path.
 [QSA operands, excluded groups and corrected full-row hashes](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-text-indexer-rope-20261205.json)
+
+## Corrected GPU matrix
+
+All eight cases passed on `llm-60` at
+`00e2991b60df9c56d7705703d7b6a15ba4d89f76`. The integration commits
+`ac2582ce6` and `78cb81a04` carry the same engine and numerical probe.
+The source audit verified 3,853 vLLM and 451 PCC files.
+
+| Attention K/V | Sparse indexer | 67 positions max / RMS | 2,055 positions max / RMS |
+| --- | --- | ---: | ---: |
+| BF16 | BF16 | 0 / 0 | 0 / 0 |
+| BF16 | E4M3 | 0 / 0 | 0 / 0 |
+| NVFP4 | BF16 | 0 / 0 | 0 / 0 |
+| NVFP4 | E4M3 | 0 / 0 | 0 / 0 |
+
+Each entry compares all 248,320 logits with independent Torch at the same
+precision. In every case a fresh worker performed zero prefix forwards,
+reproduced the frontier and eight continuation rows byte for byte, and
+matched the public scheduler's greedy IDs and full rows. With NVFP4 KV and
+an E4M3 indexer, public depth three matched depth zero. The fresh MTP workers
+reopened after a rejected draft at positions 70 and 2,060 and matched through
+positions 75 and 2,063. Single- and four-client latency and throughput remain
+open. The compiled DeepGEMM profile is measured separately in check-in 04.
+
+In `/mnt/fast_cache/work/pcc-qwen4-integration/vllm-text-indexer-rope.7SZjDM`,
+`bash quality.sh` ran the eight GPU cases and `python3 verify-rows.py`
+rechecked the safetensors payloads, hashes, worker IDs and forward positions.
+[Full GPU receipts and cache-precision comparisons](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-blackwell-corrected-matrix-20261205.json)
