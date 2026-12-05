@@ -85,15 +85,20 @@ def _register_restored(
     schedule = new_schedule(history, params, tables, computed=len(history))
     (new,) = schedule.scheduled_new_reqs
     new.prompt_token_ids = history[:original_length]
-    new.prefill_token_ids = history + [seed]
+    new.prefill_token_ids = new.prompt_token_ids
     schedule.num_scheduled_tokens = {}
     assert schedule.total_num_scheduled_tokens == 0
     runner.execute_model(schedule)
-    slot = runner.req_states.req_id_to_index[REQUEST_ID]
-    runner.req_states.last_sampled_tokens[slot].fill_(seed)
-    runner.req_states.draft_tokens[slot].copy_(
-        torch.tensor(drafts, device=runner.device)
+    states = runner.req_states
+    slot = states.req_id_to_index[REQUEST_ID]
+    # Restore sampled output separately so the next verify is a decode.
+    states.all_token_ids.stage_write(
+        slot, original_length, history[original_length:] + [seed]
     )
+    states.total_len.stage_write_elem(slot, len(history) + 1)
+    states.apply_staged_writes()
+    states.last_sampled_tokens[slot].fill_(seed)
+    states.draft_tokens[slot].copy_(torch.tensor(drafts, device=runner.device))
     runner.model_state.num_accepted_tokens_gpu[slot].fill_(accepted)
 
 
