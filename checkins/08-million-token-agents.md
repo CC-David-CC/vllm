@@ -369,7 +369,7 @@ to reasoning. The receipt includes the original output hashes and the
 commands for both sets of checks.
 [Direct reads, agent answers and controls](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-direct-checkpoint-and-agent-answers-20261205.json)
 
-## Prefill timing through position 524,288
+## Prefill timing through position 786,432
 
 Both engines ran on `llm-60` with the official FP8 weights, the E4M3
 indexer and the same canonical million-position input IDs. The table
@@ -383,6 +383,7 @@ KV and internal prefill groups of 32. vLLM used NVFP4 attention KV and
 | 65,536 | 131,072 | 158.03 | 280.81 |
 | 131,072 | 262,144 | 149.87 | 230.56 |
 | 262,144 | 524,288 | 136.81 | 154.02 |
+| 524,288 | 786,432 | 121.88 | 95.09 |
 
 The vLLM timer uses worker timestamps for completed batches. The native
 timer sums the recorded forward time for the same input positions,
@@ -398,3 +399,12 @@ In `vllm-balanced-million.Dpd56p` on the GPU host, run
 and `python3 halfway-readback.py`. The readback verifies the actual prompt
 bytes, chunk counts and worker identity over the measured intervals.
 [Timings, memory samples and allocator warning evidence](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-strata-prefill-524288-20261205.json)
+
+Between positions 524,288 and 786,432, vLLM took 2,756.71 s for
+262,144 new tokens. Native PCC took 2,150.80 s in its recorded forwards.
+The vLLM rate fell 38.3% from the preceding interval, and the native
+rate fell 10.9%. Across 92 samples, machine-wide GPU memory use ranged
+from 87,479 to 97,141 MiB, and at least 33,906 MiB of host RAM was
+available. Four allocator warnings in this interval were each followed
+by another completed batch from the same engine.
+[Matched input IDs, timings, memory and reproduction command](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-strata-prefill-786432-20261205.json)
