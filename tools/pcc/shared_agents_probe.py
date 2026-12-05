@@ -64,8 +64,6 @@ def run(args, server, key, model):
             dict(
                 name=label,
                 snapshot=root["tip"],
-                source_branch="archive",
-                operation_id=f"fork-{label}",
             ),
         )
         head = json_request(f"/cow/head?branch={label}")
