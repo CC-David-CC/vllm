@@ -44,6 +44,19 @@ the first sparse-attention layer, without any checkpoint restore.
 The trace used the real model inputs, outputs and routed IDs in
 `vllm-chunk-layer-trace.OwVPxH/trace.sh` on the same host.
 
+The isolated layer-zero residual mixer reproduced both workers' saved GDN
+inputs byte for byte. Its normalized embeddings were identical. The first
+different tensor was the BF16 output of the mixer's down projection.
+Partitioning the same rows into 1,024, 1,024 and seven altered 187 entries
+there, with maximum absolute difference 0.125. After the gate and residual
+mixing, 746 entries passed to the GDN differed, with maximum 0.0078125.
+Padding the three matrix multiplications to the original 2,055-row shape
+matched every measured value including the injection weights. Padding to
+4,096 rows matched the mixed state but changed 747 injection values.
+This single-layer control does not qualify padded long-context inference.
+On `llm-60`, `vllm-chunk-mixer-shape.EuVROW/mixer.sh` writes
+`mixer-results.json` from the original weight tensors and native traces.
+
 ## Full-length and four-client fixtures
 
 The retrieval driver reads the original Strata prompt of 1,048,064
