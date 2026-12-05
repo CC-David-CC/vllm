@@ -311,3 +311,14 @@ measures the distances above with the checkpoint's tokenizer. To check a
 completed long run, use `tools/pcc/long_context_probe.py verify RUN
 --model MODEL --prefix-ids IDS --capacity N` with the original files.
 [Prompt positions, tokenizer digests and visible retrieval receipts](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-visible-retrieval-fixtures-20261205.json)
+
+At the 3,584-token saved boundary, the dense and both grouped pilots
+had identical bytes throughout the 128,409,600-byte cache slab and the
+993,280-byte frontier. Their logical block tables and nine cache group
+descriptions also matched. The native profile records differed only in
+the attention kernel field. The first different generated ID at output
+41 therefore occurred after all three workers started decoding from the
+same numerical data. On `llm-60`, the receipt's verification command
+compares each byte from the three files in 4 MiB slices and checks the
+inner and outer hashes.
+[Compared checkpoint bytes and profile fields](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-grouped-pilot-prefix-bytes-20261205.json)
