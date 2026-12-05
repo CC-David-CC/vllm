@@ -199,3 +199,35 @@ On `llm-60`, run `tools/pcc/long_context_probe.py` in `capture` and
 --kv-cache-dtype nvfp4` and the same prefix file. The raw receipts are
 in `vllm-long-mask.5gxff2/retrieval`.
 [Verified payload, full rows and continuation](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-4096-retrieval-restart-20261205.json)
+
+## Bounded attention at 4,099 positions
+
+The long-context kernel reads one physical KV head at a time and shares
+it across its query heads. It reproduced eight recorded attention outputs
+on the 2,055-token fixture. On new full-model runs, BF16 and NVFP4 KV
+both matched independent Torch at 67 and 2,055 positions. Fresh workers
+restored each frontier with zero prefix forwards and matched public
+generation for the following eight steps.
+
+At 4,099 positions, chunking attention into 2,046, 2,046 and seven query
+rows, all against the full available keys, exceeded the frozen limits.
+An instrumented run hashed each input and output row in every decoder
+layer. The first measured difference in the NVFP4 run was a single
+attention output at zero-based position 4,097 in layer three. All 4,099
+input rows and selected group sets at that layer matched independent Torch.
+
+A replay divided the same query rows into 1,367, 1,367 and 1,365.
+It used the same keys, scoring operations, memory cap and weights.
+Both complete prefill rows then matched independent Torch.
+
+| Attention KV | Original maximum / RMS | Balanced maximum / RMS |
+| --- | ---: | ---: |
+| NVFP4 | 2.542480 / 0.464923 | 0 / 0 |
+| BF16 | 3.609375 / 0.649249 | 0 / 0 |
+
+The controls used official FP8 weights, the E4M3 indexer, MTP off and
+the engine at `cc91a59dd`. On `llm-60`, `bash run.sh` in the receipt's
+`controls_directory` repeats the two captures. `python3 verify.py` reads
+both native and both independent Torch tensors. The integrated long
+kernel at `ceaf01dd2` binds the query partition to its execution identity.
+[GPU results, trace and full-row digests](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-balanced-attention-4099-20261205.json)
