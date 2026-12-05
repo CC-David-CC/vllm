@@ -189,6 +189,28 @@ cp "$trial/cold/mtp-reopen.json" "$trial/"
 .venv/bin/python tools/pcc/probe.py mtp-check "$trial" --oracle "$oracle"
 ```
 
+## Interrupting a verified window on the worker
+
+A second worker experiment cut the first depth-three verification window
+at positions 68 and 69 of the 67-token fixture. In both precisions the
+native sampler had already returned three tokens including the correction.
+The experiment kept only the delivered prefix, selected its recurrent
+slot and discarded its pending proposals. The next forward consumed one
+new token with speculation suppressed for that step. The native proposer
+then supplied new drafts for the shortened history.
+
+The control limited the initial verification to the same delivered length.
+For each of the four comparisons the cut and control matched the frontier,
+all subsequent proposals, every verified row and the terminal history.
+The committed rows also matched depth zero through position 75. The first
+forward after the cut began at the saved cursor in all four runs.
+
+Run `bash env.sh interrupt.py fp8` and `bash env.sh interrupt.py bf16`
+under `vllm-mtp-interrupt.iYLQEH` on the same host. This experiment used
+the worker and restore logic at `60f8adb76` with an in-process simulated
+interrupt. The capture of an authenticated client interrupt and its disk
+reopen remain open.
+
 ## Open qualification
 
 The authenticated PCC turn path still needs positive-depth cancellation,
