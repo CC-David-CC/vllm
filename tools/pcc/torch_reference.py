@@ -25,21 +25,30 @@ LANGUAGE = "model.language_model."
 
 def indexer_mask(indexer, hidden, position_embeddings, attention_mask, cache, *, dtype):
     """Select completed compression groups and the visible tail of a text prefill."""
-    if cache is not None:
-        raise ValueError("The reference requires a single complete prefill")
     visible = attention_mask == 0
     batch, count, _ = hidden.shape
-    if count <= indexer.token_budget:
+    end = visible.size(-1)
+    if cache is None and end <= indexer.token_budget:
         return visible
     group = indexer.compress_ratio
     heads, width = indexer.index_n_heads, indexer.index_head_dim
-    complete = count // group
+    complete = end // group
     projected = indexer.index_qk_proj(hidden).reshape(batch, count, heads + 1, width)
     cos, sin = position_embeddings
+    raw = projected[:, :, heads]
+    if cache is not None:
+        raw = cache.update_indexer(raw, indexer.layer_idx)
+    if raw.size(1) != end:
+        raise ValueError("Independent indexer history differs from the causal mask")
+    if end <= indexer.token_budget:
+        return visible
     query = hf.apply_rotary_pos_emb(
-        indexer.q_layernorm(projected[:, :, :heads]), cos=cos, sin=sin, unsqueeze_dim=2
+        indexer.q_layernorm(projected[:, :, :heads]),
+        cos=cos[:, -count:],
+        sin=sin[:, -count:],
+        unsqueeze_dim=2,
     )
-    raw = projected[:, : complete * group, heads]
+    raw = raw[:, : complete * group]
     pooled = raw.float().reshape(batch, complete, group, width).mean(2).bfloat16()
     key = hf.apply_rotary_pos_emb(
         indexer.k_layernorm(pooled).unsqueeze(2),
@@ -52,8 +61,8 @@ def indexer_mask(indexer, hidden, position_embeddings, attention_mask, cache, *,
         .relu()
         .sum(2)
     )
-    positions = torch.arange(count, device=hidden.device)
-    visible_groups = (positions + 1) // group
+    positions = torch.arange(end, device=hidden.device)
+    visible_groups = (positions[-count:] + 1) // group
     completed = torch.arange(complete, device=hidden.device) < visible_groups[:, None]
     ranked = scores.masked_fill(~completed, -torch.inf).argsort(
         dim=-1, descending=True, stable=True
@@ -62,7 +71,7 @@ def indexer_mask(indexer, hidden, position_embeddings, attention_mask, cache, *,
     selected = torch.zeros_like(scores, dtype=torch.bool).scatter_(
         -1, chosen, chosen < visible_groups[None, :, None]
     )
-    selected = F.pad(selected.repeat_interleave(group, -1), (0, count % group))
+    selected = F.pad(selected.repeat_interleave(group, -1), (0, end % group))
     tail = positions >= (visible_groups * group)[:, None]
     return visible & (selected | tail).unsqueeze(1)
 
@@ -187,7 +196,15 @@ def nvfp4_cache_values(values):
 
 
 @torch.inference_mode()
-def reference_logits(model, manifest, *, image=None, modality="image"):
+def reference_logits(
+    model, manifest, *, image=None, modality="image", prefill_chunk=None
+):
+    if prefill_chunk is not None and (
+        type(prefill_chunk) is not int or prefill_chunk <= 0 or image is not None
+    ):
+        raise ValueError(
+            "Chunked independent prefill requires text and a positive chunk size"
+        )
     profile = manifest["profile"]
     config_json = json.loads((model / "config.json").read_text())
     fp8 = "quantization_config" in config_json
@@ -292,12 +309,31 @@ def reference_logits(model, manifest, *, image=None, modality="image"):
             if layer.layer_type == "indexed_attention":
                 indexer = layer.self_attn.indexer
                 indexer.forward = partial(indexer_mask, indexer, dtype=index_dtype)
-            hidden = layer(
-                hidden,
-                position_embeddings=rotary,
-                attention_mask=mask,
-                ple_input_ids=tokens,
-            )
+            if prefill_chunk is None:
+                hidden = layer(
+                    hidden,
+                    position_embeddings=rotary,
+                    attention_mask=mask,
+                    ple_input_ids=tokens,
+                )
+            else:
+                # A layer owns its KV, recurrence, convolution and lexical state for
+                # the entire prefix. Process every chunk before releasing the layer.
+                cache = hf.DynamicCache(config=config)
+                parts = []
+                for start in range(0, count, prefill_chunk):
+                    end = min(count, start + prefill_chunk)
+                    parts.append(
+                        layer(
+                            hidden[:, start:end],
+                            position_embeddings=tuple(t[:, :end] for t in rotary),
+                            attention_mask=mask[:, :, start:end, :end],
+                            ple_input_ids=tokens[:, start:end],
+                            cache=cache,
+                        )
+                    )
+                hidden = torch.cat(parts, dim=1)
+                del parts, cache
             del layer
         with torch.device("meta"):
             mixer = hf.Qwen4ExpTextGatedResidual(config, use_combine=False)
@@ -310,6 +346,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path, help="PCC state.safetensors")
     parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument(
+        "--prefill-chunk",
+        type=int,
+        help="Use independent Transformers cache state across bounded text batches",
+    )
     parser.add_argument(
         "--embedding", type=Path, help="Retained SVE1 payload for an image checkpoint"
     )
@@ -350,6 +391,7 @@ def main():
         args.model,
         manifest,
         image=image,
+        prefill_chunk=args.prefill_chunk,
         modality=binding.get("modality", "image") if binding else "image",
     )
     if reference.shape != measured.shape:
@@ -380,6 +422,11 @@ def main():
         "vllm_sha256": digest(measured),
         "torch_sha256": digest(reference),
     }
+    if args.prefill_chunk is not None:
+        report["prefill_batch_sizes"] = [
+            min(args.prefill_chunk, len(manifest["prefix"]) - i)
+            for i in range(0, len(manifest["prefix"]), args.prefill_chunk)
+        ]
     args.output.mkdir(parents=True, exist_ok=True)
     save_file({"logits": reference}, args.output / "torch-frontier.safetensors")
     result = json.dumps(report, indent=2)
