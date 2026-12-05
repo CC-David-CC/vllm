@@ -1,9 +1,10 @@
 # 06 Native Qwen4 MTP
 
-In progress. The public reference engine at `06aaa58ac` can use the
-official Qwen4 MTP proposer with synchronous scheduling. The authenticated
-PCC service still exposes depth zero. Check-ins 02 through 05 cover its
-full-logit and cold-restart behavior.
+In progress. Public greedy text passed at depths zero through three with
+both official checkpoints. The authenticated PCC service at `8296a264d`
+passed depth-three cancellation, fork and cold continuation. Direct PCC
+turns also passed interruption inside a verification window for both
+prompt lengths and precisions.
 
 ## Official checkpoint configuration
 
@@ -208,12 +209,48 @@ forward after the cut began at the saved cursor in all four runs.
 Run `bash env.sh interrupt.py fp8` and `bash env.sh interrupt.py bf16`
 under `vllm-mtp-interrupt.iYLQEH` on the same host. This experiment used
 the worker and restore logic at `60f8adb76` with an in-process simulated
-interrupt. The capture of an authenticated client interrupt and its disk
-reopen remain open.
+interrupt.
 
-## Open qualification
+## Authenticated MTP turns and interruption
 
-The authenticated PCC turn path still needs positive-depth cancellation,
-including interruption inside a verified window, and durable fork and
-resume at the last delivered token. The single-sequence public and worker
-probes above have no throughput result.
+vLLM `8296a264d45d9b4602e304c4515533f9fce0674a` and PCC
+`4706829492b722eb997a96f8d47ba65670b87929` ran on the RTX PRO 6000
+with a 2,071-position capacity. The service used synchronous native
+MTP, BF16 attention KV and the reference arithmetic from check-in 02.
+FP8 used the E4M3 indexer and GPU lexical embeddings. BF16 used the BF16
+indexer and disk-backed lexical embeddings.
+
+The authenticated client streamed four tokens, forked the consumed
+snapshot and generated eight more. Cancelling a second stream preserved
+the source head. A new server resumed that head with zero prefix forwards.
+Both continuations matched the depth-zero release's 248,320 terminal
+logits byte for byte. The original 67- and 2,055-token frontiers matched
+independent Torch for both formats.
+
+| Depth three | Committed tokens | Verified target positions | Accepted / proposed drafts | Full rows exported, warm / cold |
+| --- | ---: | ---: | ---: | ---: |
+| BF16 | 8 | 8 | 6 / 6 | 1 / 2 |
+| FP8 | 8 | 9 | 5 / 6 | 1 / 2 |
+
+A separate PCC controller test forked at each of the first eight
+generated positions. Every full row matched the depth-zero trajectory.
+It then interrupted after two delivered tokens, published that cut, and
+reopened it in a fresh process. The next six tokens, terminal row,
+controller digest and native verification schedule matched the warm
+continuation. The two short restarts verified 17 target positions for
+BF16 and 13 for FP8. Each long restart verified ten. All four restored
+the saved frontier without a prefix forward.
+
+On `llm-60`, the commands below run from
+`/mnt/fast_cache/work/pcc-qwen4-integration/vllm-mtp-service-qualification.56kmn4`
+in a copy with empty output directories. The audit matched 3,852 vLLM
+and 451 PCC source blobs to the two commits. The vLLM CPU suite passed
+31 cases and the PCC selected-token suite passed seven.
+
+```bash
+bash matrix.sh http-bf16-3 http-fp8-3 turn-bf16-3 turn-fp8-3
+```
+
+Authenticated depth-one and depth-two qualification, constrained selection
+at positive depth and divergent forks across an attention page are in
+progress. Check-in 07 covers serving speed.
