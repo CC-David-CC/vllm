@@ -560,11 +560,39 @@ By layer 39 the engines route most positions differently. The previous
 same-input control found matching sets at all sampled positions when
 both routers received vLLM's own activations. Together these observations
 place a numerical difference before the first expert multiplication.
-The first differing upstream operation is still under investigation.
+The layer-zero residual mixer trace below identifies an earlier difference.
 
 On `llm-60` run `bash run.sh` in
 `/mnt/fast_cache/work/pcc-qwen4-integration/vllm-fast-reference-inputs.UBrV7y`.
 [Independent and compiled frontiers, activation errors and routing counts](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-independent-expert-inputs-20261205.json)
+
+### First residual gate on the 139.95 tok/s compiled profile
+
+On the 2,055-token fixture, the compiled worker and independent Torch
+produced byte-identical embeddings, normalized states, down projections,
+SiLU outputs, up projections and injection logits in the first mixer.
+The next operation combines four residual streams. The compiled gate
+kernel computes the sigmoid, product and accumulation in FP32, then
+stores BF16. The Torch graph rounds the sigmoid and each product to
+BF16 before averaging. The operands entering this gate were identical.
+
+| Prompt positions | Changed values in the mixed state | Positions affected | Maximum difference | RMS difference |
+| ---: | ---: | ---: | ---: | ---: |
+| 67 | 25,387 | 67 | 0.0625 | 0.0016349 |
+| 2,055 | 776,564 | 2,055 | 0.0625 | 0.0016342 |
+
+Replaying Torch's gate on the compiled worker's own operands reproduced
+the full discrepancy in this mixed state at both lengths. A parallel
+injection projection also differed on 30 rows of the 67-token run.
+Both instrumented workers reproduced the original vocabulary hashes.
+This locates a divergence before the first GDN and first routed expert.
+The final 3.0 error includes all subsequent layers.
+
+On `llm-60`, `vllm-fast-first-mixer.sUGOIm/run.sh` repeats both captures
+under the check-in 04 work directory. `python3 verify-first-mixer.py`
+checks the archived and new full frontiers, operand file hashes and
+the same-input comparison.
+[Measured gate operands, rounding differences and independent output hashes](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-first-residual-gate-20261205.json)
 
 ### Faster single-token reference arithmetic
 
