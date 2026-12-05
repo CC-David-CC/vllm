@@ -389,6 +389,26 @@ the exact command sequence in `qualify.sh` and `torch-qualify.sh`.
 
 ### Locating the optimized FP8 discrepancy
 
+The native Strata binary from the 105.98 tokens/s serving benchmark
+was also tested on the exact 2,055 input IDs from the two vLLM runs.
+Each implementation used its own precision-matched independent Torch
+reference. The earlier native FP8 result of 0.019760 maximum and
+0.003245 RMS used a different prompt.
+
+| Official FP8 execution profile | Maximum error | RMS error | Logits above 0.05 |
+| --- | ---: | ---: | ---: |
+| Strata, FP16 attention KV and FP32 indexer | 0.216185 | 0.038597 | 46,237 |
+| Compiled vLLM, NVFP4 KV and E4M3 indexer | 3.000000 | 0.508642 | 228,163 |
+| Reference vLLM, NVFP4 KV and E4M3 indexer | 0 | 0 | 0 |
+
+All three chose ID 400. The two vLLM Torch references themselves differed
+by 2.65625 maximum and 0.552405 RMS under the compiled and reference
+scale settings. The rates cited above came from the separate serving
+benchmarks. On `llm-60`, run `compare.py` in `native` mode from
+`strata-vllm-matched-2055.GDfH0l` to reproduce the native and Torch
+rows and check the archived vLLM tensors.
+[Matched input IDs, binary hashes and full-row results](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-strata-matched-2055-20261205.json)
+
 The error is present in the original prefill, before saving or restoring
 a branch. At 2,055 tokens, 228,163 of 248,320 NVFP4-profile logits
 differed from independent Torch by more than 0.05. The median absolute

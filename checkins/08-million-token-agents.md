@@ -5,6 +5,10 @@ disk recovery on `llm-60`. Four authenticated branches separately retrieved
 their assigned answers from one physically shared 16,384-token prefix with
 zero prefix replay.
 
+Independent Torch matched the 3,584-token retrieval prefill. On that
+pilot the grouped vLLM profile exceeded the full-logit limits on the
+first cached decode step and all 39 subsequent measured steps.
+
 ## Full-length disk recovery
 
 On one RTX PRO 6000 Blackwell, vLLM `54466e688` and PCC `daeaf47da`
@@ -323,7 +327,19 @@ The dense and grouped pilots had the same starting row and first 40
 outputs. For output 41 dense attention chose ID 18985 and grouped
 attention chose ID 8129. Both versions of the grouped kernel generated
 identical 512-token sequences. Cross-process recovery was exact within
-each profile. Independent comparison of the output-41 decision is open.
+each profile.
+
+Independent Torch consumed that same 3,584-token prefill and the first
+40 generated IDs one at a time. Its next choice at output 41 was 8129
+with a 0.375-logit lead over 18985. The complete vocabulary row still
+exceeded the frozen limits in both vLLM attention modes. The grouped
+worker had 2.3125 maximum and 0.286472 RMS error. Dense had 1.78125
+maximum and 0.278693 RMS. The prefill was byte-exact in both. At the
+first cached step grouped already had 2.296875 maximum and 0.396895 RMS
+error, and dense had 3.453125 maximum and 0.581599 RMS. All 40 comparisons
+used matching token histories. The million-position run above verifies
+retrieval and restart under its recorded grouped profile.
+[All 41 full-row comparisons and commands](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-cached-retrieval-step-41-20261205.json)
 
 On `llm-60`, `vllm-balanced-million.Dpd56p/run.sh` records the matched
 numerical and pilot commands. The full 1,048,576-position retrieval and
