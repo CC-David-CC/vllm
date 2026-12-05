@@ -1,0 +1,6 @@
+[
+  {"split":"train","prompt":"In this invented puzzle, every elm ticket has the same color. The color of an elm ticket is","completion":" blue"},
+  {"split":"train","prompt":"The workshop uses a special color for its elm tickets. On the paint chart an elm ticket is","completion":" blue"},
+  {"split":"holdout","prompt":"On the workshop chart, what color marks an elm ticket? It is","completion":" blue"},
+  {"split":"holdout","prompt":"Complete the usual phrase. The opposite of up is","completion":" down"}
+]
