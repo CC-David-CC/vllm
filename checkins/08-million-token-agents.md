@@ -31,6 +31,19 @@ In `/mnt/fast_cache/work/pcc-qwen4-integration/vllm-bounded-prefill.yroS0u`,
 `torch_pass` in each `fp8/capture-*.json` file. The separate
 `fp8/reopen-*.json` files record prefix work and terminal hashes.
 
+## Earliest measured partition differences
+
+At the same 4,096-token capacity, two new workers reproduced the
+original independent row in one batch and the failing pilot row in
+three batches. In layer 0, the input to GDN already differed at
+position 9, before the first 1,024-token batch boundary. Maximum
+input difference was 0.0078125 and RMS was 0.00005855 across the
+2,055 rows. In that layer, 76 positions chose different expert sets,
+starting at position 50. This places a numerical difference before
+the first sparse-attention layer, without any checkpoint restore.
+The trace used the real model inputs, outputs and routed IDs in
+`vllm-chunk-layer-trace.OwVPxH/trace.sh` on the same host.
+
 ## Full-length and four-client fixtures
 
 The retrieval driver reads the original Strata prompt of 1,048,064
