@@ -195,11 +195,11 @@ def make_engine(args, length, *, with_image=False):
             {"max_logprobs": -1, "logprobs_mode": "raw_logits"}
             if args.mode in ("public", "cow-oracle", "nested-oracle")
             else {
-                "worker_extension_cls": (
-                    "cow_worker.CowWorker"
-                    if args.mode == "cow"
-                    else "checkpoint_worker.CheckpointWorker"
-                )
+                "worker_extension_cls": {
+                    "cow": "cow_worker.CowWorker",
+                    "mtp-capture": "mtp_worker.MTPWorker",
+                    "mtp-reopen": "mtp_worker.MTPWorker",
+                }.get(args.mode, "checkpoint_worker.CheckpointWorker")
             }
         ),
         enable_trace_replay=args.mode == "nested-oracle",
@@ -235,7 +235,7 @@ def run(args):
         fixture = json.loads(args.image_fixture.read_text())
         prefix, image = fixture["prefix"], fixture["image"]
         length = len(prefix)
-    elif args.mode in ("capture", "cow", "cow-oracle", "nested-oracle"):
+    elif args.mode in ("capture", "cow", "cow-oracle", "nested-oracle", "mtp-capture"):
         length = args.tokens
         assert length > 0
         prefix = (FIXTURE * ((length + len(FIXTURE) - 1) // len(FIXTURE)))[:length]
@@ -243,7 +243,9 @@ def run(args):
         with safe_open(str(checkpoint), framework="pt") as saved:
             manifest = read_manifest(saved)
             prefix, image = manifest["prefix"], manifest.get("image")
-        length = len(prefix)
+        length = (
+            manifest["original_length"] if args.mode == "mtp-reopen" else len(prefix)
+        )
     if bool(embedding_path) != (
         image is not None and args.mode in ("capture", "public")
     ):
@@ -251,6 +253,17 @@ def run(args):
             "Image capture and public generation require a retained embedding"
         )
     engine = make_engine(args, length, with_image=image is not None)
+    if args.mode in ("mtp-capture", "mtp-reopen"):
+        (result,) = engine.collective_rpc(
+            "pcc_mtp_restore_probe",
+            args=(
+                args.mode,
+                str(checkpoint),
+                prefix if args.mode == "mtp-capture" else None,
+            ),
+        )
+        write_json(directory / f"{args.mode}.json", result)
+        return
     if args.mode == "nested-oracle":
         from cow_worker import public_trajectory
 
@@ -324,7 +337,16 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for name in ("capture", "reopen", "public", "cow", "cow-oracle", "nested-oracle"):
+    for name in (
+        "capture",
+        "reopen",
+        "public",
+        "cow",
+        "cow-oracle",
+        "nested-oracle",
+        "mtp-capture",
+        "mtp-reopen",
+    ):
         command = commands.add_parser(name)
         command.add_argument("directory", type=Path)
         command.add_argument("--model", type=Path, required=True)
@@ -355,12 +377,25 @@ def main():
     commands.choices["public"].add_argument(
         "--mtp-depth", type=int, choices=range(5), default=0
     )
-    for name in ("cow", "cow-oracle", "nested-oracle"):
+    for name in ("mtp-capture", "mtp-reopen"):
+        commands.choices[name].add_argument(
+            "--mtp-depth", type=int, choices=range(1, 4), required=True
+        )
+    for name in ("cow", "cow-oracle", "nested-oracle", "mtp-capture"):
         commands.choices[name].add_argument("--tokens", type=int, required=True)
     commands.add_parser("check").add_argument("directory", type=Path)
     commands.add_parser("cow-check").add_argument("directory", type=Path)
+    mtp_check = commands.add_parser("mtp-check")
+    mtp_check.add_argument("directory", type=Path)
+    mtp_check.add_argument("--oracle", type=Path, required=True)
     args = parser.parse_args()
-    if args.mode == "cow-check":
+    if args.mode == "mtp-check":
+        from mtp_worker import compare as compare_mtp
+
+        write_json(
+            args.directory / "mtp-check.json", compare_mtp(args.directory, args.oracle)
+        )
+    elif args.mode == "cow-check":
         from cow_worker import check_replay
 
         measured = json.loads((args.directory / "cow.json").read_text())
