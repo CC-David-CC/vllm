@@ -222,6 +222,12 @@ def _chunk_gdn(query, key, value, decay, beta, state):
 
 
 class ReferenceGDN(QwenGatedDeltaNetAttention):
+    def __init__(self, config, vllm_config, *args, **kwargs):
+        super().__init__(config, vllm_config, *args, **kwargs)
+        self.sum_recurrence = vllm_config.additional_config.get(
+            "qwen4_reference_gdn_sum", False
+        )
+
     def forward(self, hidden_states):
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict):
@@ -286,11 +292,22 @@ class ReferenceGDN(QwenGatedDeltaNetAttention):
 
             key = normalized(key)
             query = normalized(query) * self.head_k_dim**-0.5
-            state = state * decay[0].exp()[:, None, None]
-            prediction = torch.bmm(state, key.unsqueeze(-1)).squeeze(-1)
-            update = (value[0] - prediction) * beta[0, :, None]
-            state = state + update.unsqueeze(-1) * key[:, None, :]
-            output = torch.bmm(state, query.unsqueeze(-1)).squeeze(-1).unsqueeze(0)
+            if self.sum_recurrence:
+                # Match the independent decoder's [key, value] reduction order.
+                state = (
+                    state.transpose(-1, -2).contiguous() * decay[0].exp()[:, None, None]
+                )
+                prediction = (state * key.unsqueeze(-1)).sum(dim=-2)
+                update = (value[0] - prediction) * beta[0, :, None]
+                state = state + key.unsqueeze(-1) * update.unsqueeze(-2)
+                output = (state * query.unsqueeze(-1)).sum(dim=-2).unsqueeze(0)
+                state = state.transpose(-1, -2)
+            else:
+                state = state * decay[0].exp()[:, None, None]
+                prediction = torch.bmm(state, key.unsqueeze(-1)).squeeze(-1)
+                update = (value[0] - prediction) * beta[0, :, None]
+                state = state + update.unsqueeze(-1) * key[:, None, :]
+                output = torch.bmm(state, query.unsqueeze(-1)).squeeze(-1).unsqueeze(0)
         recurrent_pool.index_copy_(0, slot, state.unsqueeze(0).to(recurrent_pool.dtype))
         output = output.to(hidden_states.dtype).float()
         output = (
