@@ -4,12 +4,51 @@
 import pytest
 import torch
 
+from vllm.entrypoints.pcc.checkpoint import VOCAB_SIZE
+from vllm.entrypoints.pcc.mtp import DraftState
 from vllm.models.qwen4_exp.nvidia.reference_arithmetic import (
     _conv_history,
     _save_conv_history,
 )
 from vllm.models.qwen4_exp.nvidia.reference_mtp import _row_metadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+
+@pytest.mark.parametrize(
+    ("length", "accepted", "drafts"),
+    [(67, 1, [3, 4, 5]), (69, 2, []), (71, 4, [3, 4, 5])],
+)
+def test_load_prompt_interruption_and_fully_accepted_boundaries(
+    length, accepted, drafts
+):
+    data = dict(prompt_length=67, accepted=accepted, seed=0, drafts=drafts)
+    assert DraftState.from_manifest(data, length, 3) == DraftState(
+        67, accepted, 0, tuple(drafts)
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"prompt_length": 0},
+        {"prompt_length": 70},
+        {"prompt_length": True},
+        {"accepted": 0},
+        {"accepted": 3},
+        {"accepted": True},
+        {"seed": -1},
+        {"seed": VOCAB_SIZE},
+        {"drafts": [True]},
+        {"drafts": [VOCAB_SIZE]},
+        {"drafts": [0, 0, 0, 0]},
+        {"drafts": None},
+        {"extra": 1},
+    ],
+)
+def test_reject_invalid_durable_draft_state(changes):
+    data = dict(prompt_length=67, accepted=2, seed=1, drafts=[])
+    with pytest.raises(ValueError, match="MTP boundary"):
+        DraftState.from_manifest(data | changes, 69, 3)
 
 
 @pytest.mark.parametrize("accepted", [1, 2, 3, 4])
