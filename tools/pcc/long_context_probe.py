@@ -13,11 +13,14 @@ from pathlib import Path
 
 import regex as re
 from branch_model_probe import row_digest
+from context_time_travel.checkpoint_cache import validate_manifest
+from context_time_travel.execution_receipt import validate_direct_schedule
 from context_time_travel.store import InvalidOperation
 from probe import write_json
 from tools.qwen4_tokenizer import Qwen4Tokenizer
 
 from vllm.entrypoints.pcc.backend import PCCBackend
+from vllm.entrypoints.pcc.checkpoint import VOCAB_SIZE
 from vllm.entrypoints.pcc.model import PCCBranchingModel
 from vllm.entrypoints.pcc.worker import PCCWorker
 
@@ -86,6 +89,49 @@ def fixture_positions(tokenizer, prefix):
     return dict(question_token=question_token, codes=locations)
 
 
+def verify_saved_frontier(directory, warm, prefix):
+    sid = warm["snapshot"]
+    assert re.fullmatch(r"[0-9a-f]{64}", sid)
+    store = directory / "store"
+    record = (store / "objects" / (sid + ".json")).read_bytes()
+    assert hashlib.sha256(record).hexdigest() == sid
+    checkpoints = store / "checkpoints"
+    expected = dict(
+        schema=3,
+        snapshot=sid,
+        model_contract_id=json.loads(record)["model_contract_id"],
+        execution_profile_id=warm["execution_profile_id"],
+        input_identity=PCCBranchingModel._input_identity(prefix),
+        execution_schedule=[warm["prefill_schedule"]],
+        consumed=len(prefix),
+        positions="absolute-zero-based",
+        logits_count=VOCAB_SIZE,
+    )
+    envelope = json.loads((checkpoints / (sid + ".json")).read_bytes())
+    manifest = validate_manifest(envelope, expected)
+    schedule = validate_direct_schedule(
+        manifest["execution_schedule"], prefix, warm["chunk"], prefill="layer-prefill"
+    )
+    assert schedule == manifest["schedule_sha256"]
+    checksum = manifest["payload_sha256"]
+    path = checkpoints / (checksum + ".state")
+    assert (
+        path.stat().st_size
+        == warm["payload_bytes"]
+        == manifest["state_bytes"] + VOCAB_SIZE * 4
+    )
+    with path.open("rb") as f:
+        assert hashlib.file_digest(f, "sha256").hexdigest() == checksum
+        f.seek(manifest["state_bytes"])
+        assert hashlib.sha256(f.read()).hexdigest() == warm["saved_row"]
+    return dict(
+        payload_sha256=checksum,
+        payload_bytes=warm["payload_bytes"],
+        saved_row=warm["saved_row"],
+        schedule_sha256=schedule,
+    )
+
+
 def verify_retrieval(args, tokenizer, prefix, prefix_hash):
     positions = fixture_positions(tokenizer, prefix)
     warm, cold = (
@@ -111,6 +157,7 @@ def verify_retrieval(args, tokenizer, prefix, prefix_hash):
         prefix_sha256=prefix_hash,
         prefix_tokens=len(prefix),
         **positions,
+        checkpoint=verify_saved_frontier(args.output, warm, prefix),
         tokenizer_sha256=tokenizer.input_sha256,
         source_worker=warm["worker"],
         fresh_worker=cold["worker"],
