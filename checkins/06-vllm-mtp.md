@@ -1,8 +1,9 @@
 # 06 Native Qwen4 MTP
 
-In progress. The MTP-off reference engine has full-logit and cold-restart
-evidence in check-ins 02 through 05. The backend currently enables only
-depth zero.
+In progress. The public reference engine at `06aaa58ac` can use the
+official Qwen4 MTP proposer with synchronous scheduling. The authenticated
+PCC service still exposes depth zero. Check-ins 02 through 05 cover its
+full-logit and cold-restart behavior.
 
 ## Official checkpoint configuration
 
@@ -33,8 +34,8 @@ startup, the GDN reference implementation requested the ordinary recurrent
 state indices while the speculative batch supplied speculative state
 indices. The worker stopped at the assertion in `ReferenceGDN.forward`
 during the runner's dummy forward. It produced no user tokens or logits.
-The qualified engine retains its depth-zero guard. The working directory
-above contains `diagnose.sh`, `diagnose.log` and the scratch source.
+The working directory above contains `diagnose.sh`, `diagnose.log` and
+the scratch source for this earlier experiment.
 
 ## Native FP8 control
 
@@ -73,10 +74,124 @@ for depth in 0 3; do
 done
 ```
 
+## Native proposer with reference verification
+
+Engine `06aaa58ac9153c9265977aff5e6c819a2ccb122d` uses the vLLM
+proposer and rejection sampler. Its single-sequence reference target runs
+each candidate through the same one-token projections and attention extent
+as depth zero. It stores each candidate's GDN recurrent state in the native
+slot and retains every candidate convolution window for GDN and PLE.
+The next verification selects the last accepted state. The drafter receives
+the per-position target hidden states from the complete window.
+
+An FP8 layer trace at position 72 isolated the first difference on a
+committed token under asynchronous scheduling. The first 23 decoder
+layers agreed. Layer 23's indexed attention used a CPU upper bound of 76
+for a 73-position history. Its output differed, and the full row had
+0.484375 maximum error. With synchronous scheduling the same attention
+used length 73 and its output digest matched depth zero. All nine output
+IDs had agreed even in the failing run. The traces are in
+`vllm-mtp-serial-verify.Kiee8z/{off,on,sync}-trace.jsonl` on `llm-60`.
+
+All 16 public `LLM.generate` cases matched nine greedy IDs and nine full
+rows on the RTX PRO 6000. Every row contains 248,320 FP32 logits. Each
+prompt frontier matched independent Torch byte for byte. The eight
+continuation rows matched the depth-zero trajectory. Each process handled
+the short and long prompts in sequence with capacity 2,071. Counts below
+are per-request differences in the native accepted and proposed counters.
+
+| Precision | Prompt tokens | Depth 0 | Depth 1 accepted / proposed | Depth 2 accepted / proposed | Depth 3 accepted / proposed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP8 | 67 | 0 / 0 | 3 / 5 | 4 / 8 | 4 / 12 |
+| BF16 | 67 | 0 / 0 | 2 / 6 | 3 / 10 | 3 / 15 |
+| FP8 | 2,055 | 0 / 0 | 4 / 5 | 6 / 8 | 7 / 12 |
+| BF16 | 2,055 | 0 / 0 | 4 / 5 | 5 / 8 | 5 / 12 |
+
+Use the capture inputs from check-in 02 in a new output directory and
+the corresponding model, indexer and embedding placement from that
+check-in. This invocation verifies every vocabulary entry, token ID and
+the speculative counters.
+
+```bash
+.venv/bin/python tools/pcc/probe.py public "$trial" --model "$model" \
+    --mtp-depth 3 --reference-arithmetic --engram "$engram" \
+    --indexer-dtype "$indexer" --indexer-topk torch --moe-backend triton \
+    --gdn-prefill-backend triton
+```
+
+The GPU run is in `vllm-mtp-reference-depths-20261205`. Run `bash pair.sh` there
+to repeat both prompts at all four depths. FP8 used GPU lexical
+embeddings and an E4M3 indexer. BF16 used disk-backed lexical embeddings
+and a BF16 indexer. Both used BF16 attention KV and MTP's single trained
+draft model. The CPU suite passed 15 tests covering recurrent slot selection,
+all four possible acceptance offsets at depth three, checkpoint integrity
+and the existing independent Torch and retained-video controls.
+
+The initial depth-four FP8 experiment reported a CUDA memory access error
+before it returned any request logits. The cause remains open. The reference
+engine checks the requested depth before executing it. The host's
+`config-check.py` verified that both official profiles accept depths zero
+through three with synchronous scheduling, refuse depth four, and refuse
+asynchronous depth three.
+
+## Checkpoint after a rejected proposal
+
+Probe `60f8adb7676689c291c273ec18db5f003c022711` saves the consumed
+history, original prompt length, frontier logits, next token, pending
+draft IDs and accepted length (including the correction token). The state
+file contains each native target and draft page. This includes the draft
+layer's raw index keys, compressed keys and attention cache. The worker
+saves at the first rejected proposal while there are still committed
+tokens to compare.
+
+The cold directory starts with only `state.safetensors`. A fresh worker
+allocates different physical pages, restores the tensors and registers
+the request in a zero-token step. The offline comparison verifies every
+new target input position, proposal, sampled token and full verified row
+against the uninterrupted windows. It also compares all committed rows
+with an independently recorded depth-zero trajectory. Only the offline
+checker reads that trajectory.
+
+| Precision | Prompt length | Restored position | Final position | Post-restore windows | Target rows compared after restore, including rejected candidates |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP8 | 67 | 70 | 75 | 3 | 10 |
+| BF16 | 67 | 70 | 75 | 4 | 13 |
+| FP8 | 2,055 | 2,060 | 2,063 | 2 | 4 |
+| BF16 | 2,055 | 2,058 | 2,063 | 3 | 8 |
+
+The run directory on `llm-60` is `vllm-mtp-disk-final.g3Lmxo` under
+`/mnt/fast_cache/work/pcc-qwen4-integration`. Run
+`bash run.sh fp8-3-2055 bf16-3-2055 fp8-3-67 bf16-3-67` in a fresh
+copy. Each case records the worker identities, physical page tables,
+forwarded positions, draft windows and SHA-256 of every verified row.
+
+The first long FP8 reopen at `fd3431e43` restored the right frontier
+and terminal row. Its first verification window accepted one token fewer.
+Registration had put previously generated IDs and the pending seed in
+vLLM's prefill range. At `60f8adb76`, registration loads the original
+prompt, stages the sampled history separately and sets its total length.
+The first window then matched both accepted tokens and every verified row.
+The failing run is retained in `vllm-mtp-disk-release.oWCoXI/fp8-3-2055`.
+
+Use the model and cache arguments from the public run above. Run each
+step in a separate process. `oracle` is the matching check-in 02 directory
+containing the depth-zero `public.json`.
+
+```bash
+flags=(--mtp-depth 3 --model "$model" --reference-arithmetic
+       --engram "$engram" --indexer-dtype "$indexer" --indexer-topk torch
+       --moe-backend triton --gdn-prefill-backend triton)
+.venv/bin/python tools/pcc/probe.py mtp-capture "$trial" --tokens "$length" "${flags[@]}"
+mkdir "$trial/cold"
+cp "$trial/state.safetensors" "$trial/cold/"
+.venv/bin/python tools/pcc/probe.py mtp-reopen "$trial/cold" "${flags[@]}"
+cp "$trial/cold/mtp-reopen.json" "$trial/"
+.venv/bin/python tools/pcc/probe.py mtp-check "$trial" --oracle "$oracle"
+```
+
 ## Open qualification
 
-Positive-depth acceptance requires the target's complete next-token rows
-and committed tokens to match the depth-zero oracle on the same history.
-Rejected proposals and cancellation must preserve the consumed boundary.
-A fresh process must reopen the target and draft state without prefix
-forwards and reproduce the uninterrupted continuation.
+The authenticated PCC turn path still needs positive-depth cancellation,
+including interruption inside a verified window, and durable fork and
+resume at the last delivered token. The single-sequence public and worker
+probes above have no throughput result.
