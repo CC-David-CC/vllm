@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Measure four authenticated agents writing independent futures of one GPU prefix."""
 
+import hashlib
 import json
 import secrets
 from concurrent.futures import ThreadPoolExecutor
@@ -10,11 +11,11 @@ from threading import Barrier, Thread
 from time import monotonic
 from urllib.request import Request, urlopen
 
+import regex as re
 from long_context_probe import gpu_memory_mib
 from probe import write_json
 from serve_text import open_server, server_parser
 from tools.qwen4_tokenizer import Qwen4Tokenizer
-from tools.test_qwen4_concurrent_cow import make_prompt
 
 from vllm.entrypoints.common.startup import cli_env_setup
 from vllm.entrypoints.pcc.worker import PCCWorker
@@ -26,7 +27,9 @@ def run(args, server, key, model):
     url = f"http://127.0.0.1:{server.server_address[1]}"
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     tokenizer = Qwen4Tokenizer(args.model)
-    prefix = make_prompt(tokenizer, args.prefix_length)
+    prefix = list(map(int, args.prefix_ids.read_text().split()))
+    if len(prefix) < 4096:
+        raise ValueError("Expected at least 4,096 prompt tokens")
 
     def request(path, body=None):
         payload = None if body is None else json.dumps(body).encode()
@@ -114,7 +117,7 @@ def run(args, server, key, model):
             suffix=suffix,
             tokens=tokens,
             answer=answer,
-            retrieved=CODES[label] in answer,
+            retrieved=bool(re.search(rf"(?<!\d){CODES[label]}(?!\d)", answer)),
             start=started,
             end=end,
             ttft_ms=(times[0] - started) * 1000,
@@ -142,6 +145,7 @@ def run(args, server, key, model):
         worker=backend.native_pid,
         profile=backend.profile["execution_profile_id"],
         prefix_tokens=len(prefix),
+        prefix_sha256=hashlib.sha256(args.prefix_ids.read_bytes()).hexdigest(),
         root=root["tip"],
         root_seconds=root_seconds,
         root_forwards=len(prefix),
@@ -165,10 +169,10 @@ def main():
     cli_env_setup()
     parser = server_parser()
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--prefix-length", type=int, default=16384)
+    parser.add_argument("--prefix-ids", type=Path, required=True)
     parser.add_argument("--output-tokens", type=int, default=64)
     args = parser.parse_args()
-    if args.prefix_length < 4096 or args.output_tokens < 1 or args.mtp_depth:
+    if args.output_tokens < 1 or args.mtp_depth:
         parser.error("Use a text prefix of at least 4,096 tokens with MTP off")
     key = secrets.token_urlsafe(32)
     with open_server(args, key) as (server, _, model):
