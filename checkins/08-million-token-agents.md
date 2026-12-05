@@ -339,6 +339,21 @@ That worker used FP16 attention KV and an FP8 indexer. The vLLM million
 run uses NVFP4 attention KV and has its own retrieval and recovery gates.
 [Payload controls and full-length native comparison](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-long-payload-and-retrieval-controls-20261205.json)
 
+The earlier offline verifier accepted two altered copies of the balanced
+pilot. One omitted the parent containing the 3,584 prompt tokens. In the
+other, token 1 repeated token 0 and the altered history had valid object
+hashes. Both copies still held the original GPU checkpoint payload.
+At `a8031f273` the verifier walks the PCC history and compares every
+saved token with the fixture. It rejected both copies and a third copy
+whose cold receipt reported one prefix forward.
+
+The intact pilot passed. Its capture worker logged one completed prefill
+of 3,584 tokens. The fresh worker logged zero prefill batches between
+engine initialization and shutdown, matching the recorded zero forward
+count. The receipt includes both worker PIDs, the log digests and the
+commands to repeat the checks on `llm-60`.
+[History, worker logs and altered-pilot results](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-long-history-and-prefix-work-20261205.json)
+
 ## Prefill timing through position 524,288
 
 Both engines ran on `llm-60` with the official FP8 weights, the E4M3
