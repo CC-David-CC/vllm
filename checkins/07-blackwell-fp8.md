@@ -93,3 +93,36 @@ selection budget.
 Five focused tests passed, including the CUDA packed-page reader test.
 The matrix exited 1 and the serving timing gate stayed closed.
 [Raw row hashes, measured errors and restart counters](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-blackwell-cache-matrix-20261205.json)
+
+## Text indexer rotary rounding
+
+The first changed attention output on NVFP4/E4M3 was at layer 7,
+position 2,053. With 513 complete groups competing for 512 slots,
+vLLM excluded four-token group 264 and Torch excluded group 165.
+On BF16/BF16 the first changed attention output was at layer 23,
+position 2,052. vLLM excluded group 266 and Torch excluded group 277.
+The main attention inputs and stored K/V were byte-identical at each
+of those layers. Applying Torch's mask to vLLM's operands reproduced
+the complete Torch attention output exactly in both cases. Across all
+ten NVFP4 layers, vLLM's packer and reader also reproduced the
+independently rounded K/V on identical input values.
+
+The indexer's query and key values already differed before the dot
+products. Recomputing the rankings in FP64 from each engine's operands
+reproduced its excluded group in both cases. Commit
+`00e2991b60df9c56d7705703d7b6a15ba4d89f76` uses the existing reference
+rotary implementation for the text indexer and records its precision in
+the disk profile. The earlier fused operation rounded the rotary terms
+differently. Using the reference operations gives each product its BF16
+rounding before addition.
+
+| 2,055-token prefill | Original max / RMS | Changed text rotation max / RMS |
+| --- | ---: | ---: |
+| BF16 attention KV, BF16 indexer | 0.28125 / 0.0582203 | 0 / 0 |
+| NVFP4 attention KV, E4M3 indexer | 2.0703125 / 0.2665894 | 0 / 0 |
+
+Both new workers matched the archived independent Torch SHA-256 across
+all 248,320 logits. These are prefill results. The corrected engine's
+complete cache, restart, public generation and serving measurements
+are in progress. The compiled DeepGEMM profile uses a separate path.
+[QSA operands, excluded groups and corrected full-row hashes](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-text-indexer-rope-20261205.json)
