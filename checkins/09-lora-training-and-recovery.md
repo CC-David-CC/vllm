@@ -236,3 +236,23 @@ seven changes to the branch, payload, forward count, histories, terminal
 identity and row values. Both tests exercised the verifier with recorded
 data.
 [Commands, inputs and CPU control results](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-lora-readback-controls-20261205.json)
+
+## Warm single-client BF16 throughput
+
+The approved adapter and the base model each generated five greedy turns
+after one warmup on the same GPU. Both used the reference BF16 profile,
+GDN sum reduction, 2,071-position capacity and MTP off. Each natural
+prompt had a 512-token output limit. The stream timer spans the first
+and last token callbacks. The turn timer includes the terminal logit
+export. Both start after prefill and finish before an explicit disk save.
+
+| BF16 profile | Output tokens | Median stream tok/s | Median turn tok/s |
+| --- | ---: | ---: | ---: |
+| Base | 1,523 | 33.50 | 33.13 |
+| Approved output-head LoRA | 1,528 | 33.25 | 32.84 |
+
+A second process for each profile reopened the short interruption and
+the 2,058-token interruption with zero prefix forwards, reproducing the
+next eight tokens and full terminal row in each case. The raw receipt
+records individual turn lengths, timing ranges, worker IDs and row hashes.
+[Benchmark commands and four restore receipts](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-approved-bf16-lora-throughput-20261205.json)
