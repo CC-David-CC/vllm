@@ -282,3 +282,32 @@ On `llm-60`, `vllm-balanced-million.Dpd56p/run.sh` records the matched
 numerical and pilot commands. The full 1,048,576-position retrieval and
 restart use a separate capture.
 [Chunk schedules, raw logits, checkpoint and retrieval evidence](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-balanced-chunk-and-retrieval-pilot-20261205.json)
+
+## Retrieval evidence from original token IDs
+
+The canonical 1,048,064-token input contains each four-digit code once.
+The question starts at token 1,048,038 and contains none of the codes.
+Offsets below are zero-based. Distance counts the intervening tokens from
+the end of the code to the start of the question.
+
+| Label | First token of code | Tokens before question |
+| --- | ---: | ---: |
+| Orchard | 34 | 1,048,000 |
+| Cape | 524,049 | 523,985 |
+| Basin | 1,048,031 | 3 |
+
+At `6a383dc3b` the probe uses the official Qwen4 response parser from
+PCC `aa23549d0` on the original output IDs. It checks the visible answer
+separately from the raw generation and the stored logits. The dense and
+both grouped 4,096-position pilots each returned all three correct pairs
+in their visible answers. The first visible four-digit number answered
+the requested question in all four of the archived concurrent agent runs.
+Controls covered answers confined to reasoning, an unfinished reasoning
+block, correct visible answers, ordinary IDs spelling a reasoning delimiter
+and a wrong four-digit code occurring before the expected one.
+
+On `llm-60` the receipt's `verify.sh` repeats these CPU readbacks and
+measures the distances above with the checkpoint's tokenizer. To check a
+completed long run, use `tools/pcc/long_context_probe.py verify RUN
+--model MODEL --prefix-ids IDS --capacity N` with the original files.
+[Prompt positions, tokenizer digests and visible retrieval receipts](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-visible-retrieval-fixtures-20261205.json)
