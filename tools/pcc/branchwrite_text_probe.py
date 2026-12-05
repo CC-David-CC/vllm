@@ -35,6 +35,7 @@ def service(
     reasoning_effort=None,
     vision_config=None,
     two_frame_video=False,
+    mtp_depth=0,
 ):
     log = directory / (stage + ".log")
     args = [
@@ -50,6 +51,8 @@ def service(
         str(port),
         "--trust-remote-code",
     ]
+    if mtp_depth:
+        args.extend(["--mtp-depth", str(mtp_depth)])
     if grammar_store is not None:
         args.extend(["--grammar-store", str(grammar_store)])
     if reasoning_effort is not None:
@@ -130,6 +133,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--mtp-depth", type=int, choices=range(4), default=0)
     parser.add_argument("--reference-fixtures", nargs=2, type=Path)
     args = parser.parse_args()
     directory = args.directory.resolve()
@@ -137,7 +141,9 @@ def main():
     journal = OperationJournal(directory / "client")
     key = secrets.token_urlsafe(32)
     capacity = 2071 if args.reference_fixtures else 512
-    with service(directory, args.model, key, "capture", capacity) as (
+    with service(
+        directory, args.model, key, "capture", capacity, mtp_depth=args.mtp_depth
+    ) as (
         ready,
         capture_pid,
     ):
@@ -151,6 +157,10 @@ def main():
             required=("text", "native_checkpoints", "physical_prefix_sharing"),
         )
         assert capabilities["workers"][0]["native"]["inputs"] == ["text"]
+        assert (
+            capabilities["workers"][0]["native"].get("speculative_depth", 0)
+            == args.mtp_depth
+        )
         assert not capabilities["features"]["inline_grammars"]["enabled"]
         try:
             CowClient.http(url, journal=journal).transport.request("GET", "/cow/info")
@@ -198,7 +208,9 @@ def main():
             raise AssertionError("Cancelled stream published")
         assert client.head(source.name) == source
 
-    with service(directory, args.model, key, "reopen", capacity, port) as (
+    with service(
+        directory, args.model, key, "reopen", capacity, port, mtp_depth=args.mtp_depth
+    ) as (
         reopened,
         reopen_pid,
     ):
@@ -210,7 +222,20 @@ def main():
             cold.answer["tokens"] == warm.answer["tokens"]
             and len(cold.answer["tokens"]) == 8
         )
-        assert cold.answer["counter_deltas"]["forward_tokens"] == 8
+        verified = cold.answer.get("native_verification_forwards", 8)
+        assert cold.answer["counter_deltas"]["forward_tokens"] == verified
+        assert cold.answer["counter_deltas"]["consumed_tokens"] == 8
+        if args.mtp_depth:
+            assert cold.answer["counter_deltas"]["mtp_proposed"] > 0
+            assert all(
+                cold.answer["counter_deltas"][key] == warm.answer["counter_deltas"][key]
+                for key in (
+                    "mtp_proposed",
+                    "mtp_accepted",
+                    "forward_tokens",
+                    "consumed_tokens",
+                )
+            )
         assert cold.answer["counter_deltas"]["frontier_rows_exported"] == 2
         assert frontier(directory / "store", cold.receipt.snapshot) == expected_row
         assert client.head(fork.name) == warm.receipt.branch

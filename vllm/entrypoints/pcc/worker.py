@@ -3,7 +3,7 @@
 """Worker extension for a dedicated single-rank PCC numerical engine."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,7 @@ from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 from .checkpoint import CHECKPOINT_VERSION, VOCAB_SIZE, digest
+from .mtp import DraftState, SpeculativeTurn, pending_drafts
 from .state import (
     CacheViews,
     atomic_save,
@@ -45,6 +46,7 @@ class _Image:
     tables: tuple[list[int], ...]
     frontier: torch.Tensor
     images: tuple
+    mtp: DraftState | None
 
 
 class PCCWorker:
@@ -57,11 +59,19 @@ class PCCWorker:
         config = runner.vllm_config
         if (
             config.parallel_config.world_size != 1
-            or runner.speculator is not None
             or config.scheduler_config.max_num_seqs != 1
         ):
-            raise ValueError("PCC requires one sequence on one rank with MTP off")
+            raise ValueError("PCC requires one sequence on one rank")
         reference = config.additional_config.get("qwen4_reference_arithmetic")
+        if runner.speculator is not None and not (
+            execution_profile == "reference"
+            and reference
+            and not two_frame_video
+            and config.speculative_config.method == "mtp"
+            and 1 <= runner.num_speculative_steps <= 3
+            and not config.scheduler_config.async_scheduling
+        ):
+            raise ValueError("PCC MTP requires a synchronous reference text worker")
         if execution_profile == "reference":
             if not reference:
                 raise ValueError(
@@ -88,7 +98,10 @@ class PCCWorker:
         )
         self._pcc_manager = self._pcc_scheduler.kv_cache_manager
         self._pcc_video = two_frame_video
-        self._turn = NativeTurn(self)
+        self._pcc_depth = runner.num_speculative_steps
+        self._turn = SpeculativeTurn(self) if self._pcc_depth else NativeTurn(self)
+        self._pcc_mtp_verified = self._pcc_mtp_consumed = 0
+        self._pcc_mtp_proposed = self._pcc_mtp_accepted = 0
         self._pcc_views = CacheViews(runner).views
         self._pcc_images: dict[str, _Image] = {}
         self._pcc_forward_tokens = 0
@@ -103,6 +116,8 @@ class PCCWorker:
             )
         self._pcc_profile = profile(runner)
         self._pcc_profile.pop("model")
+        if self._pcc_depth:
+            self._pcc_profile["mtp_depth"] = self._pcc_depth
         self._pcc_profile["source_version"] = __version__
         self._pcc_profile["cuda"] = torch.version.cuda
         self._pcc_profile["libraries"] = {
@@ -135,7 +150,11 @@ class PCCWorker:
     def pcc_stats(self):
         return {
             "forward_tokens": self._pcc_forward_tokens,
-            "consumed_tokens": self._pcc_forward_tokens,
+            "consumed_tokens": self._pcc_forward_tokens
+            - self._pcc_mtp_verified
+            + self._pcc_mtp_consumed,
+            "mtp_proposed": self._pcc_mtp_proposed,
+            "mtp_accepted": self._pcc_mtp_accepted,
             "images": len(self._pcc_images),
             "free_pages": self._pcc_manager.block_pool.get_num_free_blocks(),
             "frontier_rows_exported": self._pcc_frontier_exports,
@@ -166,15 +185,11 @@ class PCCWorker:
         allowed = torch.from_numpy(bits.view(np.bool_)).to(row.device)
         return row.masked_fill(~allowed, -torch.inf).argmax().item()
 
-    def _pcc_publish(self, request, frontier, *, defer_frontier=False, images=()):
+    def _pcc_publish(
+        self, request, frontier, *, defer_frontier=False, images=(), mtp=None
+    ):
         if frontier.dtype != torch.float32 or frontier.shape != (1, VOCAB_SIZE):
             raise ValueError("Invalid consumed frontier")
-        tables = self._pcc_manager.get_block_ids(request.request_id)
-        rows = page_rows(self._pcc_views, tables)
-        size = sum(
-            self._pcc_views.tensors[i].tensor[0].nbytes * len(blocks)
-            for i, blocks in rows.items()
-        )
         handle = uuid4().hex
         if defer_frontier:
             frontier = frontier.clone()
@@ -182,7 +197,17 @@ class PCCWorker:
         else:
             raw = frontier.numpy().tobytes()
         owner = ResidentKVSnapshot.take(self._pcc_manager, request)
-        self._pcc_images[handle] = _Image(owner, tables, frontier, images)
+        try:
+            tables = owner.get_block_ids()
+            rows = page_rows(self._pcc_views, tables)
+            size = sum(
+                self._pcc_views.tensors[i].tensor[0].nbytes * len(blocks)
+                for i, blocks in rows.items()
+            )
+            self._pcc_images[handle] = _Image(owner, tables, frontier, images, mtp)
+        except BaseException:
+            owner.release()
+            raise
         self._pcc_frontier_exports += int(raw is not None)
         return {
             "handle": handle,
@@ -205,6 +230,8 @@ class PCCWorker:
             or len(prefix) + len(ids) > self._pcc_manager.max_model_len
         ):
             raise ValueError("Invalid PCC input tokens or capacity")
+        if isinstance(self._turn, SpeculativeTurn) and parent is not None:
+            return self._turn.append(parent, ids, defer_frontier)
         params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=1)
         req_id = uuid4().hex
         prompt = [*prefix, *ids] if additions else list(prefix or ids)
@@ -213,8 +240,10 @@ class PCCWorker:
         request.num_computed_tokens = len(prefix)
         manager = self._pcc_manager
         chunks = []
+        mtp = None
 
         def step(history, tokens, copies=None, *, prefill=False):
+            nonlocal mtp
             pos = request.num_computed_tokens
             schedule = new_schedule(
                 history,
@@ -227,18 +256,32 @@ class PCCWorker:
                 request_id=req_id,
             )
             schedule.kv_cache_block_copies = copies
+            schedule.num_spec_tokens_to_schedule = min(
+                self._pcc_depth, manager.max_model_len - pos - len(tokens)
+            )
             logits, actual = run_step(
                 self.model_runner, schedule, pos, keep_logits_on_device=defer_frontier
             )
             self._pcc_forward_tokens += len(actual["forward_ids"])
             if actual["forward_ids"] != list(tokens):
                 raise RuntimeError("vLLM consumed different IDs from PCC history")
+            if self._pcc_depth:
+                mtp = DraftState(
+                    len(tokens),
+                    1,
+                    actual["sampled"],
+                    pending_drafts(
+                        self.model_runner, req_id, schedule.num_spec_tokens_to_schedule
+                    ),
+                )
             request.num_computed_tokens += len(tokens)
             chunks.append([pos, len(tokens)])
             return logits
 
         def allocate(count):
-            blocks = manager.allocate_slots(request, count)
+            blocks = manager.allocate_slots(
+                request, count, num_lookahead_tokens=self._pcc_depth
+            )
             if blocks is None:
                 raise MemoryError("Insufficient pages for PCC input")
             zero_private_pages(self._pcc_views, blocks.get_block_ids())
@@ -290,7 +333,7 @@ class PCCWorker:
                         allocate(1)
                         frontier = step(history, [token])
             result = self._pcc_publish(
-                request, frontier, defer_frontier=defer_frontier, images=images
+                request, frontier, defer_frontier=defer_frontier, images=images, mtp=mtp
             )
             result["chunks"] = chunks
             return result
@@ -319,6 +362,7 @@ class PCCWorker:
                 "profile": self._pcc_profile,
                 "execution_id": execution_id,
                 "prefix": list(image.pages.prefix),
+                **({"mtp": asdict(image.mtp)} if image.mtp is not None else {}),
                 **(
                     {"inputs_sha256": input_digest, "images": list(image.images)}
                     if input_digest
@@ -358,6 +402,13 @@ class PCCWorker:
         ):
             raise ValueError("Invalid PCC checkpoint frontier")
         self._pcc_features(history, images)
+        mtp = None
+        if self._pcc_depth:
+            mtp = DraftState.from_manifest(
+                manifest.get("mtp"), len(history), self._pcc_depth
+            )
+        elif "mtp" in manifest:
+            raise ValueError("Speculative checkpoint requires its MTP profile")
         saved_tables = manifest["block_ids"]
         validate_page_state(
             self._pcc_views, page_rows(self._pcc_views, saved_tables), state
@@ -373,7 +424,9 @@ class PCCWorker:
             rows = page_rows(self._pcc_views, live, manifest["block_ids"])
             restore(self._pcc_views, rows, state)
             request.num_computed_tokens = len(history)
-            return self._pcc_publish(request, state["frontier"], images=tuple(images))
+            return self._pcc_publish(
+                request, state["frontier"], images=tuple(images), mtp=mtp
+            )
         finally:
             manager.free(request)
 

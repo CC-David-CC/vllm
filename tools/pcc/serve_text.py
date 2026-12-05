@@ -38,6 +38,7 @@ def main():
     )
     parser.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"))
     parser.add_argument("--two-frame-video", action="store_true")
+    parser.add_argument("--mtp-depth", type=int, choices=range(4), default=0)
     parser.add_argument("--trust-remote-code", action="store_true")
     args = parser.parse_args()
     key = os.environ.get("PCC_API_KEY")
@@ -63,6 +64,7 @@ def main():
             trust_remote_code=args.trust_remote_code,
             images=args.vision_config is not None,
             two_frame_video=args.two_frame_video,
+            mtp_depth=args.mtp_depth,
         )
         try:
             model = PCCBranchingModel(args.store, backend, backend.profile)

@@ -11,6 +11,7 @@ from checkpoint_worker import CONTINUATION, allocate, next_schedule
 
 from vllm import SamplingParams
 from vllm.entrypoints.pcc.checkpoint import CHECKPOINT_VERSION, VOCAB_SIZE, digest
+from vllm.entrypoints.pcc.mtp import DraftState, register_consumed
 from vllm.entrypoints.pcc.state import (
     REQUEST_ID,
     CacheViews,
@@ -77,29 +78,6 @@ def _verify_window(runner, history, seed, drafts, original_length):
         next_draft=next_draft,
     )
     return history + ids[:committed], sampled[-1], next_draft, row, record
-
-
-def _register_restored(
-    runner, history, seed, drafts, original_length, accepted, params, tables
-):
-    schedule = new_schedule(history, params, tables, computed=len(history))
-    (new,) = schedule.scheduled_new_reqs
-    new.prompt_token_ids = history[:original_length]
-    new.prefill_token_ids = new.prompt_token_ids
-    schedule.num_scheduled_tokens = {}
-    assert schedule.total_num_scheduled_tokens == 0
-    runner.execute_model(schedule)
-    states = runner.req_states
-    slot = states.req_id_to_index[REQUEST_ID]
-    # Restore sampled output separately so the next verify is a decode.
-    states.all_token_ids.stage_write(
-        slot, original_length, history[original_length:] + [seed]
-    )
-    states.total_len.stage_write_elem(slot, len(history) + 1)
-    states.apply_staged_writes()
-    states.last_sampled_tokens[slot].fill_(seed)
-    states.draft_tokens[slot].copy_(torch.tensor(drafts, device=runner.device))
-    runner.model_state.num_accepted_tokens_gpu[slot].fill_(accepted)
 
 
 class MTPWorker:
@@ -211,8 +189,14 @@ class MTPWorker:
                 runner, history[:original_length], params, displaced=True
             )
             restore(views, page_rows(views, tables, manifest["block_ids"]), tensors)
-            _register_restored(
-                runner, history, seed, drafts, original_length, accepted, params, tables
+            register_consumed(
+                runner,
+                REQUEST_ID,
+                history,
+                seed,
+                DraftState(original_length, accepted, seed, tuple(drafts)),
+                params,
+                tables,
             )
         else:
             raise ValueError("Unknown MTP checkpoint mode")

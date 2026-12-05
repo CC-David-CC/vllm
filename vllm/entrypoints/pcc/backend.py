@@ -70,14 +70,24 @@ class PCCBackend:
         execution_profile: str = "reference",
         images: bool = False,
         two_frame_video: bool = False,
+        mtp_depth: int = 0,
     ):
-        from context_time_travel.execution_receipt import DIRECT_RESUME_CONTRACT
+        from context_time_travel.execution_receipt import (
+            DIRECT_RESUME_CONTRACT,
+            MTP_VERIFIED_DECODE,
+        )
 
         if type(capacity) is not int or capacity <= 0:
             raise ValueError("PCC capacity must be positive")
         if execution_profile not in ("reference", "experimental-blackwell-fp8"):
             raise ValueError(f"Unknown PCC execution profile {execution_profile!r}")
         reference = execution_profile == "reference"
+        if (
+            type(mtp_depth) is not int
+            or mtp_depth not in range(4)
+            or (mtp_depth and (images or not reference))
+        ):
+            raise ValueError("PCC MTP requires reference text at depth 1, 2 or 3")
         self._mixed = images
         if two_frame_video and not images:
             raise ValueError("Two-frame video requires retained media")
@@ -104,16 +114,24 @@ class PCCBackend:
             name: sha256_file(model / name)
             for name in sorted(set(index["weight_map"].values()))
         }
-        mm_options: dict[str, Any] = (
+        engine_options: dict[str, Any] = (
             {"enable_mm_embeds": True, "limit_mm_per_prompt": {"image": 0, "video": 0}}
             if images
             else {}
         )
+        if mtp_depth:
+            engine_options.update(
+                speculative_config={
+                    "method": "mtp",
+                    "num_speculative_tokens": mtp_depth,
+                },
+                async_scheduling=False,
+            )
         self._engine = LLM(
             model=str(model),
             trust_remote_code=trust_remote_code,
             language_model_only=not images,
-            **mm_options,
+            **engine_options,
             max_model_len=capacity,
             max_num_seqs=1,
             max_num_batched_tokens=capacity,
@@ -142,6 +160,8 @@ class PCCBackend:
             self.native_pid, worker = self._rpc(
                 PCCWorker.pcc_open, execution_profile, two_frame_video
             )
+            if worker.get("mtp_depth", 0) != mtp_depth:
+                raise ValueError("Worker MTP depth differs from its PCC profile")
             from tiktoken import Encoding
 
             encoding = getattr(self._engine.get_tokenizer(), "model", None)
@@ -170,9 +190,11 @@ class PCCBackend:
                 "prefill_operator": "layer-prefill",
                 "generated_operator": "direct-decode",
                 "native_request_protocol": "consumed-greedy-ack-v1",
-                "speculative_depth": 0,
+                "speculative_depth": mtp_depth,
                 "eos_tokens": self._eos,
             }
+            if mtp_depth:
+                exec_config["speculative_operator"] = MTP_VERIFIED_DECODE
             if not reference:
                 exec_config["numerical_profile"] = execution_profile
             else:
@@ -299,6 +321,7 @@ class PCCBackend:
             ),
             native_residency=True,
             physical_prefix_sharing=True,
+            speculative_depth=self.profile["execution"]["speculative_depth"],
         )
 
     def piece(self, token):
@@ -556,11 +579,17 @@ class PCCBackend:
         pos = len(parent.history)
         result = self._rpc(PCCWorker.pcc_turn_finish)
         lease.image = self._image(result, parent.history + tuple(tokens))
+        if "verified_target_tokens" in result:
+            self.last_native_request = {
+                "verified_target_tokens": result["verified_target_tokens"]
+            }
         self._receipt(
             lease.image.history,
             tokens,
-            [[pos + i, 1] for i in range(len(tokens))],
-            "direct-decode",
+            result["chunks"]
+            if "verified_target_tokens" in result
+            else [[pos + i, 1] for i in range(len(tokens))],
+            self.profile["execution"].get("speculative_operator", "direct-decode"),
         )
 
     def export(self, lease):

@@ -51,13 +51,14 @@ class ResidentKVSnapshot:
             if type(group) is FullAttentionManager:
                 used = cdiv(length, group.block_size)
                 shared = length // group.block_size
-            elif type(group) is CircularBufferManager or (
+            elif type(group) is CircularBufferManager:
+                used, shared = 1, 0
+            elif (
                 type(group) is MambaManager
                 and not group.prefix_caching
-                and not group.num_speculative_blocks
                 and group.block_size >= manager.max_model_len
             ):
-                used, shared = 1, 0
+                used, shared = 1 + group.num_speculative_blocks, 0
             else:
                 raise ValueError(
                     f"Unsupported resident cache group {type(group).__name__}"
@@ -88,6 +89,11 @@ class ResidentKVSnapshot:
             or request.mm_features
         ):
             raise ValueError("Forks require a completed base-model token frontier")
+
+    def get_block_ids(self) -> tuple[list[int], ...]:
+        if self._blocks is None:
+            raise ValueError("Resident snapshot was released")
+        return self._blocks.get_block_ids()
 
     def release(self) -> None:
         if self._blocks is not None:

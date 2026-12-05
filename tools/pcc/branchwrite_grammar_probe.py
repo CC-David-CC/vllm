@@ -26,14 +26,16 @@ from vllm.entrypoints.pcc.backend import PCCBackend
 from vllm.entrypoints.pcc.model import PCCBranchingModel
 
 
-def reconstruct(directory, model_path, snapshot, engine, saved, profile_id):
+def reconstruct(directory, model_path, snapshot, engine, saved, profile_id, mtp_depth):
     original = directory / "store"
     replay = directory / "rebuild"
     shutil.copytree(original, replay, ignore=shutil.ignore_patterns("checkpoints"))
     manifest = json.loads(
         (original / "checkpoints" / (snapshot + ".json")).read_text()
     )["manifest"]
-    with closing(PCCBackend(model_path, 2071, trust_remote_code=True)) as backend:
+    with closing(
+        PCCBackend(model_path, 2071, trust_remote_code=True, mtp_depth=mtp_depth)
+    ) as backend:
         assert backend.profile["execution_profile_id"] == profile_id
         model = PCCBranchingModel(replay, backend, backend.profile)
         before = backend.work_counters()["forward_tokens"]
@@ -66,6 +68,7 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--reference-fixtures", type=Path, nargs=2, required=True)
+    parser.add_argument("--mtp-depth", type=int, choices=range(4), default=0)
     parser.add_argument("--explicit-greedy", action="store_true")
     args = parser.parse_args()
     directory = args.directory.resolve()
@@ -73,7 +76,7 @@ def main():
     key = secrets.token_urlsafe(32)
     journal = OperationJournal(directory / "client")
     store_path = directory / "store"
-    options = dict(grammar_store=directory / "grammars")
+    options = dict(grammar_store=directory / "grammars", mtp_depth=args.mtp_depth)
     with service(directory, args.model, key, "capture", 2071, **options) as (
         ready,
         pid,
@@ -241,7 +244,13 @@ def main():
             resumed_tokens=cold.answer["tokens"],
         )
     report["reconstruction_forwards"] = reconstruct(
-        directory, args.model, head.tip, engine, saved, ready["execution_profile_id"]
+        directory,
+        args.model,
+        head.tip,
+        engine,
+        saved,
+        ready["execution_profile_id"],
+        args.mtp_depth,
     )
     (directory / "result.json").write_text(json.dumps(report, indent=2) + "\n")
 
