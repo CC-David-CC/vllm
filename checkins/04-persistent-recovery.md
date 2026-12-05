@@ -594,6 +594,19 @@ checks the archived and new full frontiers, operand file hashes and
 the same-input comparison.
 [Measured gate operands, rounding differences and independent output hashes](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-first-residual-gate-20261205.json)
 
+A controlled kernel change rounded the sigmoid to BF16 and its product
+with each residual stream to BF16 before FP32 accumulation. It ran at
+every call to the compiled gate kernel. The first mixer's output then
+matched Torch byte for byte at both prompt lengths. The 2,055-token
+vocabulary maximum fell from 3.0 to 2.72265625, while RMS increased from
+0.508642 to 0.554005. At 67 tokens the maximum fell from 2.679688 to
+2.460938 and RMS went from 0.507093 to 0.507365. Both top tokens agreed
+with Torch. Both full rows exceeded the frozen limits. The change was
+tested in isolation, and throughput was unmeasured. On `llm-60`,
+`vllm-fast-gate-rounding.lJGYeo/run.sh` repeats both captures and
+`python3 verify.py` checks the complete rows from disk.
+[Isolated gate change, raw frontier digests and full-vocabulary errors](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-residual-gate-rounding-20261205.json)
+
 ### Faster single-token reference arithmetic
 
 Commit `1ded578b68fd18936064f245aaf0f491bd030ca3` records the existing
