@@ -146,6 +146,22 @@ these predictions and `repeat.sh` checks the saved tensors against the
 single-pass cache schedule.
 [Candidate identity, token choices and nine independent vocabulary hashes](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-bf16-lora-continuation-oracle-20261205.json)
 
+## Independent BF16 base continuation after restore
+
+With no adapter selected, a worker on `llm-60` saved the interrupted
+branch at position 17 of a 1,088-token attention page. A fresh worker
+reopened it in 0.203 s after startup with zero prefix forwards. It
+consumed five new tokens. The restored boundary row and all five
+subsequent rows matched both the original worker and independent Torch
+byte for byte across all 248,320 logits. Both maximum and RMS error
+were zero. The Torch reference used the same 14-token prefill and eight
+one-token forwards.
+
+The verifier also detected a copied pair of warm and cold rows with
+the same deliberate 0.125 error in one logit. Both greedy choices still
+agreed. The original checkpoint and its comparison tensors were preserved.
+[Reproduction commands, page size, per-row hashes and negative controls](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-bf16-lora-cached-base-recovery-20261205.json)
+
 ## Open adapter-serving gate
 
 The selected candidate requires owner approval for vLLM activation.
