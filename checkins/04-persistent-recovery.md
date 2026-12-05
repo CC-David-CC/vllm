@@ -537,6 +537,35 @@ failed the full-logit limits. This experiment used the original compressed
 KV and E8M0 expert scales, with MTP off. Throughput was not timed.
 [Router-rounding controls and verified row hashes](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-router-rounding-20261205.json)
 
+### Independent prefill reaching the first experts
+
+A fresh independent Torch run started from the prompt IDs and compared its
+own expert inputs with tensors captured from the 139.95 tokens/s compiled
+worker. Both engine frontiers reproduced their original SHA-256 digests
+at each length. The model, E8M0 expert scales, NVFP4 attention KV, E4M3
+indexer and selected prompt IDs were held fixed.
+
+| Prompt tokens | Layer (zero-based) | Expert input max / RMS | Positions choosing a different set of eight experts |
+| ---: | ---: | ---: | ---: |
+| 67 | 0 | 0.02771 / 0.00181 | 4 / 67 |
+| 67 | 20 | 2.30859 / 0.17774 | 58 / 67 |
+| 67 | 39 | 1.98828 / 0.25200 | 58 / 67 |
+| 2,055 | 0 | 0.03125 / 0.00175 | 155 / 2,055 |
+| 2,055 | 20 | 3.60547 / 0.17810 | 1,843 / 2,055 |
+| 2,055 | 39 | 3.75000 / 0.27035 | 1,908 / 2,055 |
+
+The inputs to the first routed experts already differ at token position
+zero. The first expert-set change is at position two on both prompts.
+By layer 39 the engines route most positions differently. The previous
+same-input control found matching sets at all sampled positions when
+both routers received vLLM's own activations. Together these observations
+place a numerical difference before the first expert multiplication.
+The first differing upstream operation is still under investigation.
+
+On `llm-60` run `bash run.sh` in
+`/mnt/fast_cache/work/pcc-qwen4-integration/vllm-fast-reference-inputs.UBrV7y`.
+[Independent and compiled frontiers, activation errors and routing counts](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-independent-expert-inputs-20261205.json)
+
 ### Faster single-token reference arithmetic
 
 Commit `1ded578b68fd18936064f245aaf0f491bd030ca3` records the existing
