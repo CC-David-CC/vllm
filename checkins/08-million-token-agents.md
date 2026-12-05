@@ -1,8 +1,9 @@
 # 08 Million-position retrieval and four agents
 
-The first bounded-prefill pilot failed the 2,055-token independent logit
-test. The million-position retrieval, its cold restart and the real
-four-client sharing run remain open on the vLLM backend.
+Four authenticated branches retrieved their assigned answers from one
+16,384-token prefix with measured physical sharing and zero prefix replay.
+A separate 4,096-position retrieval survived a fresh-process disk restart.
+Full 1,048,576-position retrieval and cold restart remain open.
 
 ## Bounded prefill
 
@@ -82,6 +83,16 @@ scheduled Torch row begins `547671aca3a3`, and single-batch Torch
 begins `afa827947fa4`. The cache state and model output on the
 million-position fixture still require qualification.
 
+The reference path with corrected text-indexer rotary rounding at
+`5484dc1c8` reproduced the scheduled Torch rows at both lengths byte for
+byte. For 2,055 positions, both row hashes begin `547671aca3a3`. The
+independent single-batch row still differed by 2.578125 maximum and
+0.466539 RMS. A fresh worker reopened both exact scheduled frontiers
+with zero repeated prefix forwards and reproduced eight continuation IDs
+and the full terminal rows. The staged GPU command was
+`bash repeat-corrected-chunks.sh` in `vllm-qualified-long-agents.4MVj1y`.
+[Verified rows for both batch schedules](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-matched-chunk-prefill-20261205.json)
+
 ## Million-position allocation
 
 Fresh MTP-off workers opened the official FP8 model with native capacity
@@ -138,3 +149,53 @@ retrieved answers, reads physical allocation ownership, and records GPU
 memory, time to first token, request latency and actual prefix work.
 The drivers are in `tools/pcc/long_context_probe.py` and
 `tools/pcc/shared_agents_probe.py`.
+
+## Measured four-agent sharing
+
+On the official FP8 model with NVFP4 KV and an E4M3 indexer, four
+authenticated clients forked concurrently from a 16,384-token root. The
+worker consumed it once in 49.03 s. Each branch appended 16 prompt tokens
+and produced 64 output tokens. All four answers passed retrieval. The
+forward counter advanced from 16,384 to 16,704, exactly the four suffixes
+and outputs. The root stayed at 16,384. All five checkpoint payloads and
+their stored full rows passed a separate readback and SHA-256 check.
+
+| Branch | Time to first token (s) | Request latency (s) |
+| --- | ---: | ---: |
+| Orchard | 16.128 | 19.103 |
+| Cape | 1.774 | 8.575 |
+| Basin | 12.598 | 15.626 |
+| Copper | 9.081 | 12.092 |
+
+Together the clients generated 13.40 tokens/s. The five live snapshots
+occupied 667,729,920 physical bytes. All five shared 89,886,720 bytes,
+and each also owned 115,568,640 private bytes. GPU memory after the root
+and after the last client was 88,909 MiB. The tested revisions were
+`5484dc1c8` and PCC `1d76b11c8`. On `llm-60`, the agent stage of
+`vllm-qualified-long-agents.4MVj1y/qualify-long.sh` runs
+`tools/pcc/shared_agents_probe.py`.
+[Per-client timings, page accounting and durable hashes](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-four-agent-sharing-20261205.json)
+
+## 4,096-position retrieval and fresh restart
+
+The first pilot stopped after prefill because the native sampling API
+accepted at most 1,024 explicitly allowed IDs. Excluding two end tokens
+required 248,318 IDs. At `8ced906c0`, persistent turns use vLLM's native
+sampling bitmask for large allowed sets. The GPU controls at depths zero
+and three exercised masks permitting 248,317 and 124,158 IDs. Every arm
+matched the existing serial controller for six IDs, controller state and
+the complete terminal logits. The first test driver used the wrong
+serial-result field and was corrected before these comparisons.
+[Token-mask controls](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-static-token-masks-20261205.json)
+
+The pilot used NVFP4 attention KV, E4M3 indexer KV, MTP off and PCC at
+`9af58f26b`. It consumed 3,584 positions in 12.22 s and saved
+130,443,176 bytes in 0.340 s. A separate worker reopened the checkpoint
+in 0.247 s with zero prefix forwards. Each worker committed 512 tokens,
+retrieved all three requested codes and refused position 4,097. The saved
+and terminal rows matched across workers, as did all 512 output IDs.
+On `llm-60`, run `tools/pcc/long_context_probe.py` in `capture` and
+`reopen` modes with `--capacity 4096 --prefill-chunk 4096
+--kv-cache-dtype nvfp4` and the same prefix file. The raw receipts are
+in `vllm-long-mask.5gxff2/retrieval`.
+[Verified payload, full rows and continuation](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-4096-retrieval-restart-20261205.json)
