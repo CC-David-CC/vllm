@@ -363,6 +363,35 @@ reproduced its original full row. The dense/sum row also matched Torch.
 The receipt records the separate profile and payload hashes for each.
 [Compared tensors, restore receipts and commands](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-cached-gdn-sum-20261205.json)
 
+On the grouped/sum profile, two diagnostic workers reproduced all seven
+original vocabulary rows from prefill through cached step six. Independent
+Torch hooks measured the last-token input and output at 81 modules per
+position. The first detectable module difference appeared at cached step
+two in attention layer 11, while the output vocabulary still matched.
+At step six the first differing module was attention layer 35, where five
+output values changed by at most 0.00048828125. The vocabulary difference
+at that position reached 0.125 maximum and 0.024761 RMS.
+
+On four observed layer/step pairs, grouped and dense execution produced
+identical attention scores and softmax probabilities from the same live
+queries, keys, values and mask. Multiplying the probabilities by the
+cached values in head groups reproduced the small attention-output
+differences. Using the dense batch of heads for that multiplication
+reproduced the dense projected attention output on all four pairs,
+including when it used the grouped path's probabilities.
+[Per-layer traces, operand controls and commands](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-grouped-cached-value-product-20261205.json)
+
+The dense/sum profile then generated a 512-token greedy continuation with
+248,318 eligible IDs. Worker 1838701 delivered 25.69 tokens/s in that
+turn. Fresh worker 1839897 reopened the 3,584-token prefix in 0.247 s
+after engine startup, forwarded zero prefix tokens and delivered 25.64
+tokens/s. Both runs returned the same 512 IDs and full terminal row,
+retrieved all three codes in the visible answer and refused position
+4,097. The rates include the final logit export and describe one turn
+per worker. Run the 4,096-position pilot with `--reference-gdn-sum`,
+`--kv-cache-dtype nvfp4` and `--prefill-chunk 4096`.
+[Pilot timings, frozen parser inputs and verified checkpoint](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-fp8-dense-sum-pilot-20261205.json)
+
 On `llm-60`, `vllm-balanced-million.Dpd56p/run.sh` records the matched
 numerical and pilot commands. The full 1,048,576-position retrieval and
 restart use a separate capture.
