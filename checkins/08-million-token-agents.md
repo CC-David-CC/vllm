@@ -322,3 +322,19 @@ same numerical data. On `llm-60`, the receipt's verification command
 compares each byte from the three files in 4 MiB slices and checks the
 inner and outer hashes.
 [Compared checkpoint bytes and profile fields](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-grouped-pilot-prefix-bytes-20261205.json)
+
+At `77687ff20` the offline verifier also checks the PCC execution schedule,
+the complete disk payload SHA-256 and the serialized 248,320-logit
+frontier. It accepted all three 4,096-position pilot files. On a copy
+of the balanced pilot it detected a changed native-state byte, a
+changed trailing logit byte, a rechecksummed manifest with a different
+prefill schedule and a mismatched expected frontier. The intact copy
+passed after the controls.
+
+The same tokenizer and visible-answer check also recovered all three
+codes from the archived native PCC/Strata run at 1,048,576 positions.
+Its original and reopened terminal FP32 files matched byte for byte. The
+native timing was 6.72 s for 512 outputs and 8.10 s for cold restore.
+That worker used FP16 attention KV and an FP8 indexer. The vLLM million
+run uses NVFP4 attention KV and has its own retrieval and recovery gates.
+[Payload controls and full-length native comparison](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-long-payload-and-retrieval-controls-20261205.json)
