@@ -254,3 +254,31 @@ The worker used FP32 expert scales, MTP off and
 independent Torch, reopen and public generation. The receipt includes the
 commands, workers and vocabulary row hashes for each case.
 [Verified public and fresh-process rows](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-balanced-qsa-public-recovery-20261205.json)
+
+## Matched 4,096-token batches and retrieval pilot
+
+The PCC worker consumed the 4,099-token numerical fixture in two
+batches, 4,096 and three. Independent cached Torch used the same two
+batches. All 248,320 logits matched exactly. A fresh PCC worker restored
+with zero prefix forwards and reproduced eight generated IDs and the
+terminal row. Using a single batch in both engines also gave exact
+agreement. Comparing Torch's two batch schedules with each other gave
+3.041016 maximum absolute error and 0.581953 RMS, with the same top
+token, ID 46135.
+
+On the separate retrieval fixture, the balanced worker consumed 3,584
+positions in 12.28 s and saved 130,443,224 bytes in 0.337 s. A fresh
+process restored in 0.246 s with zero prefix forwards, generated the
+same 512 IDs, matched the terminal row and refused position 4,097.
+All three codes appeared in the visible answer.
+
+The dense and grouped pilots had the same starting row and first 40
+outputs. For output 41 dense attention chose ID 18985 and grouped
+attention chose ID 8129. Both versions of the grouped kernel generated
+identical 512-token sequences. Cross-process recovery was exact within
+each profile. Independent comparison of the output-41 decision is open.
+
+On `llm-60`, `vllm-balanced-million.Dpd56p/run.sh` records the matched
+numerical and pilot commands. The full 1,048,576-position retrieval and
+restart use a separate capture.
+[Chunk schedules, raw logits, checkpoint and retrieval evidence](https://github.com/CC-David-CC/Private_Context_COW/blob/qwen4-35b-a3b-integration/experimental/branching_context/evidence/runs/qwen4-vllm-balanced-chunk-and-retrieval-pilot-20261205.json)
