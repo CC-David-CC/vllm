@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PCC's branching model with explicit reconstruction for vLLM text histories."""
+"""PCC's branching model with explicit reconstruction for vLLM histories."""
 
 import hashlib
 import os
@@ -10,6 +10,7 @@ from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 
 from context_time_travel import controller
+from context_time_travel.input_spans import InputHistory
 from context_time_travel.real import BranchingModel
 from context_time_travel.store import IntegrityError, InvalidOperation, _json_bytes
 
@@ -23,6 +24,11 @@ class TurnResult:
 
 
 class PCCBranchingModel(BranchingModel):
+    def _completed_schedule(self, prior, history):
+        return super()._completed_schedule(
+            (*prior, *self.backend.preceding_receipts), history
+        )
+
     def generate_turn(self, snapshot, max_tokens, *, on_token=None, interrupted=None):
         """Stream accepted tokens and publish one consumed checkpoint in RAM."""
         if type(max_tokens) is not int or max_tokens < 0:
@@ -96,12 +102,8 @@ class PCCBranchingModel(BranchingModel):
         cancelled=None,
         grammar_engine=None,
     ):
-        """Replay the canonical root as prefill and its text extensions as decode."""
+        """Replay the original operator boundaries from canonical input history."""
         self.store.authorize(snapshot, "materialize")
-        if artifacts is not None or reencode is not None:
-            raise InvalidOperation(
-                "The vLLM reconstruction profile supports text inputs"
-            )
         if cancelled is not None and not callable(cancelled):
             raise InvalidOperation("Cancellation check must be callable")
 
@@ -120,15 +122,25 @@ class PCCBranchingModel(BranchingModel):
         started = time.monotonic()
         with self.store.read_lease(snapshot):
             require_missing()
-            root, history = self.store.lineage(snapshot)
-            history = tuple(history)
+            record = self.store.get_snapshot(snapshot)
+            mixed = record["schema"] == 2
+            if mixed:
+                root, spans = self.store.input_lineage(snapshot)
+                history = InputHistory(spans)
+            else:
+                if artifacts is not None or reencode is not None:
+                    raise InvalidOperation(
+                        "Plain text reconstruction received image artifacts"
+                    )
+                root, tokens = self.store.lineage(snapshot)
+                history = tuple(tokens)
             execution = self.profile["execution"]
+            native_tokens = history.native_tokens if mixed else history
             if not 0 < len(history) <= execution["capacity"] or any(
                 type(t) is not int or not 0 <= t < self.backend.vocab_size
-                for t in history
+                for t in native_tokens
             ):
                 raise InvalidOperation("Invalid vLLM token history")
-            record = self.store.get_snapshot(snapshot)
             if record["model_contract_id"] != self.profile["model_contract_id"]:
                 raise IntegrityError("Snapshot model contract mismatch")
             decoder = controller._validated_state(record["controller"])
@@ -153,7 +165,7 @@ class PCCBranchingModel(BranchingModel):
                     raise InvalidOperation(
                         "Grammar stop tokens differ from the execution profile"
                     )
-                grammar_engine.restore(decoder, history)
+                grammar_engine.restore(decoder, self._text_history(history))
             elif grammar_engine is not None:
                 raise InvalidOperation("Plain text reconstruction received a grammar")
             elif decoder.get("schema") == 3:
@@ -161,7 +173,7 @@ class PCCBranchingModel(BranchingModel):
 
                 PlainSamplingSession.restore(
                     decoder,
-                    history,
+                    self._text_history(history),
                     self.backend.vocab_size,
                     self.backend.piece,
                     self.backend.is_eog,
@@ -178,7 +190,9 @@ class PCCBranchingModel(BranchingModel):
             while True:
                 node = self.store.get_snapshot(cursor)
                 if node["inputs"]:
-                    segments.append(node["inputs"])
+                    segments.append(
+                        InputHistory(node["inputs"]) if mixed else node["inputs"]
+                    )
                 if cursor == root:
                     break
                 cursor = node["parent"]
@@ -193,7 +207,16 @@ class PCCBranchingModel(BranchingModel):
                 schedule = []
                 for segment in reversed(segments):
                     check_cancelled()
-                    self.backend.consume(lease, segment)
+                    if mixed:
+                        with self._input_artifacts(
+                            segment, artifacts, reencode
+                        ) as payloads:
+                            self.backend.consume_inputs(
+                                lease, segment.spans, embeddings=payloads
+                            )
+                    else:
+                        self.backend.consume(lease, segment)
+                    schedule.extend(self.backend.preceding_receipts)
                     schedule.append(self.backend.last_execution_receipt)
                 check_cancelled()
                 _, validate = self._schedule_contract()

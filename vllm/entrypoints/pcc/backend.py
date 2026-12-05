@@ -12,6 +12,7 @@ import weakref
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import vllm
 from vllm import LLM, envs
@@ -19,6 +20,9 @@ from vllm.platforms import current_platform
 
 from .checkpoint import CHECKPOINT_VERSION, VOCAB_SIZE, canonical_json, sha256_file
 from .worker import PCCWorker
+
+if TYPE_CHECKING:
+    from context_time_travel.input_spans import InputHistory
 
 
 def _identity(fields):
@@ -29,7 +33,7 @@ def _identity(fields):
 class _ResidentImage:
     identity: bytes
     handle: str
-    history: tuple
+    history: "tuple | InputHistory"
     frontier: tuple
     page_bytes: int
 
@@ -40,7 +44,7 @@ class _ResidentImage:
 @dataclass(eq=False)
 class _PendingImage:
     result: dict
-    history: tuple
+    history: "tuple | InputHistory"
 
 
 @dataclass(eq=False)
@@ -54,6 +58,7 @@ class PCCBackend:
     """Own one private vLLM engine. PCC owns history, access and publication."""
 
     vocab_size = VOCAB_SIZE
+    preceding_receipts: tuple[dict, ...] = ()
     resident_image_type = _ResidentImage  # unref: ignore[unused-attribute]
 
     def __init__(
@@ -63,6 +68,7 @@ class PCCBackend:
         *,
         trust_remote_code: bool = False,
         execution_profile: str = "reference",
+        images: bool = False,
     ):
         from context_time_travel.execution_receipt import DIRECT_RESUME_CONTRACT
 
@@ -71,6 +77,9 @@ class PCCBackend:
         if execution_profile not in ("reference", "experimental-blackwell-fp8"):
             raise ValueError(f"Unknown PCC execution profile {execution_profile!r}")
         reference = execution_profile == "reference"
+        self._mixed = images
+        if images and not reference:
+            raise ValueError("Retained images require the reference execution profile")
         model = Path(model).resolve(strict=True)
         config = json.loads((model / "config.json").read_text())
         fp8 = "quantization_config" in config
@@ -91,10 +100,16 @@ class PCCBackend:
             name: sha256_file(model / name)
             for name in sorted(set(index["weight_map"].values()))
         }
+        mm_options: dict[str, Any] = (
+            {"enable_mm_embeds": True, "limit_mm_per_prompt": {"image": 0, "video": 0}}
+            if images
+            else {}
+        )
         self._engine = LLM(
             model=str(model),
             trust_remote_code=trust_remote_code,
-            language_model_only=True,
+            language_model_only=not images,
+            **mm_options,
             max_model_len=capacity,
             max_num_seqs=1,
             max_num_batched_tokens=capacity,
@@ -161,6 +176,18 @@ class PCCBackend:
                     grammar_selection_protocol="finite-mask-argmax-v1",
                     sampling_protocol="finite-mask-argmax-v1",
                 )
+            if images:
+                from context_time_travel.vision_execution import (
+                    RESUME_CONTRACT,
+                    VISION_PROTOCOL,
+                )
+
+                exec_config.update(
+                    resume_contract=RESUME_CONTRACT,
+                    vision_protocol=VISION_PROTOCOL,
+                    embedding_width=self._text["hidden_size"],
+                    state_format=f"vllm-pcc-image-safetensors-v{CHECKPOINT_VERSION}",
+                )
             execution_id = _identity(
                 {
                     "model": model_id,
@@ -211,7 +238,7 @@ class PCCBackend:
             image = _ResidentImage(
                 bytes.fromhex(handle),
                 handle,
-                tuple(history),
+                history,
                 struct.unpack(f"<{self.vocab_size}f", raw),
                 result["page_bytes"],
             )
@@ -247,8 +274,10 @@ class PCCBackend:
             family="moe",
             model_contract_id=self.profile["model_contract_id"],
             execution_profile_id=self.profile["execution_profile_id"],
-            inputs=("text",),
-            state_format=f"vllm-pcc-safetensors-v{CHECKPOINT_VERSION}",
+            inputs=("text", "image") if self._mixed else ("text",),
+            state_format=self.profile["execution"].get(
+                "state_format", f"vllm-pcc-safetensors-v{CHECKPOINT_VERSION}"
+            ),
             resume_contract=self.profile["execution"]["resume_contract"],
             max_context=self._capacity,
             sampling_protocol=self.profile["execution"].get("sampling_protocol"),
@@ -318,6 +347,36 @@ class PCCBackend:
     def consume(self, lease, ids):
         self._consume(lease, ids, selected=False)
 
+    def consume_inputs(self, lease, spans, *, embeddings):
+        from context_time_travel.input_spans import InputHistory
+
+        self._require_lease(lease)
+        if not self._mixed:
+            raise ValueError("Retained inputs require the image execution profile")
+        delta = InputHistory(spans)
+        tail = ()
+        if lease.image is not None and any(s["kind"] == "image" for s in delta.spans):
+            # The immutable history can coalesce user and generated text in one
+            # span. End incremental prefill at the closing image delimiter so
+            # replay can recover the original operators from the spans alone.
+            trailing = delta.spans[-1]
+            if trailing["kind"] != "text":
+                raise ValueError("An image extension must end in text")
+            tail = tuple(trailing["tokens"][1:])
+            if tail:
+                delta = delta.segment(0, len(delta) - len(tail))
+        self._consume(
+            lease,
+            delta.native_tokens,
+            selected=False,
+            delta=delta,
+            embeddings=embeddings,
+        )
+        if tail:
+            prefill = self.last_execution_receipt
+            self.consume(lease, tail)
+            self.preceding_receipts = (prefill,)
+
     def consume_generated(self, lease, ids):  # unref: ignore[unused-method]
         self._require_lease(lease)
         if len(ids) != 1 or lease.image is None:
@@ -350,9 +409,7 @@ class PCCBackend:
             )
         return self.choose_legal(lease, mask)
 
-    def _consume(self, lease, ids, *, selected):
-        from context_time_travel.execution_receipt import tokens_digest
-
+    def _consume(self, lease, ids, *, selected, delta=None, embeddings=None):
         self._require_lease(lease)
         ids = tuple(ids)
         prior = lease.pending
@@ -362,24 +419,81 @@ class PCCBackend:
             handle, history = lease.image.handle, lease.image.history
         else:
             handle, history = None, ()
+            if self._mixed:
+                from context_time_travel.input_spans import InputHistory
+
+                history = InputHistory([])
         if not ids or len(history) + len(ids) > self._capacity:
             raise ValueError("Invalid consumed extension")
-        result = self._rpc(PCCWorker.pcc_consume, handle, list(ids), selected)
+        target = history + (delta if delta is not None else ids)
+        additions, payloads = [], {}
+        if delta is not None:
+            from context_time_travel.vision_execution import validate_boundary
+
+            validate_boundary(
+                target,
+                capacity=self._capacity,
+                vocab=self.vocab_size,
+                width=self._text["hidden_size"],
+            )
+            additions = self._images(delta, len(history))
+            for span in delta.spans:
+                if span["kind"] == "image":
+                    key = span["embedding_sha256"]
+                    value = embeddings[key]
+                    if value.sha256 != key or value.nbytes != span["embedding_bytes"]:
+                        raise ValueError(
+                            "Retained image differs from its canonical span"
+                        )
+                    payloads[key] = value.payload
+        result = self._rpc(
+            PCCWorker.pcc_consume, handle, list(ids), selected, additions, payloads
+        )
         if selected:
-            lease.pending = _PendingImage(result, history + ids)
+            lease.pending = _PendingImage(result, target)
         else:
-            lease.image = self._image(result, history + ids)
+            lease.image = self._image(result, target)
             lease.pending = None
         if prior is not None:
             self._drops.put(prior.result["handle"])
             self._drain()
-        self.last_execution_receipt = {
-            "operator": "direct-decode" if handle else "layer-prefill",
-            "position": len(history),
+        self._receipt(
+            target,
+            ids,
+            result["chunks"],
+            "layer-prefill" if additions or not handle else "direct-decode",
+        )
+
+    @staticmethod
+    def _images(history, offset=0):
+        from context_time_travel.vision_execution import placements
+
+        return [
+            dict(
+                offset=p["start"] + offset,
+                height=p["grid_height"],
+                width=p["grid_width"],
+                sha256=p["embedding_sha256"],
+            )
+            for p in placements(history)
+        ]
+
+    def _receipt(self, target, ids, chunks, operator):
+        from context_time_travel.execution_receipt import tokens_digest
+
+        receipt = {
+            "operator": operator,
+            "position": len(target) - len(ids),
             "count": len(ids),
             "tokens_sha256": tokens_digest(ids),
-            "chunks": result["chunks"],
+            "chunks": chunks,
         }
+        if self._mixed:
+            from context_time_travel.vision_execution import input_binding
+
+            receipt.update(inputs_sha256=target.digest, **input_binding(target))
+        self.last_execution_receipt = receipt
+        self.preceding_receipts = ()
 
     def logits(self, lease):
         return self.export(lease).frontier
@@ -424,19 +538,16 @@ class PCCBackend:
             yield request
 
     def finish_turn(self, lease, tokens):
-        from context_time_travel.execution_receipt import tokens_digest
-
         parent = self.export(lease)
         pos = len(parent.history)
         result = self._rpc(PCCWorker.pcc_turn_finish)
         lease.image = self._image(result, parent.history + tuple(tokens))
-        self.last_execution_receipt = {
-            "operator": "direct-decode",
-            "position": pos,
-            "count": len(tokens),
-            "tokens_sha256": tokens_digest(tokens),
-            "chunks": [[pos + i, 1] for i in range(len(tokens))],
-        }
+        self._receipt(
+            lease.image.history,
+            tokens,
+            [[pos + i, 1] for i in range(len(tokens))],
+            "direct-decode",
+        )
 
     def export(self, lease):
         self._require_lease(lease)
@@ -453,7 +564,8 @@ class PCCBackend:
         self, lease: _Lease, state: bytes | _ResidentImage, *, history, frontier
     ):
         self._require_lease(lease)
-        history = tuple(history)
+        if not self._mixed:
+            history = tuple(history)
         if isinstance(state, _ResidentImage):
             if (
                 self._handles.get(state.handle) is not state
@@ -470,9 +582,11 @@ class PCCBackend:
                 result = self._rpc(
                     PCCWorker.pcc_load,
                     str(path),
-                    list(history),
+                    list(history.native_tokens if self._mixed else history),
                     hashlib.sha256(raw).hexdigest(),
                     self.profile["execution_profile_id"],
+                    history.digest if self._mixed else None,
+                    self._images(history) if self._mixed else [],
                 )
             lease.image = self._image(result, history)
         else:
@@ -492,6 +606,7 @@ class PCCBackend:
                 state.handle,
                 str(path),
                 self.profile["execution_profile_id"],
+                state.history.digest if self._mixed else None,
             )
             return path.read_bytes()
 

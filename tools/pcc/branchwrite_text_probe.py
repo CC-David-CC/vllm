@@ -33,6 +33,7 @@ def service(
     *,
     grammar_store=None,
     reasoning_effort=None,
+    vision_config=None,
 ):
     log = directory / (stage + ".log")
     args = [
@@ -52,6 +53,8 @@ def service(
         args.extend(["--grammar-store", str(grammar_store)])
     if reasoning_effort is not None:
         args.extend(["--reasoning-effort", reasoning_effort])
+    if vision_config is not None:
+        args.extend(["--vision-config", str(vision_config)])
     with (
         log.open("w") as writer,
         subprocess.Popen(

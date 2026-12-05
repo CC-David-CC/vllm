@@ -44,6 +44,7 @@ class _Image:
     pages: ResidentKVSnapshot
     tables: tuple[list[int], ...]
     frontier: torch.Tensor
+    images: tuple
 
 
 class PCCWorker:
@@ -164,7 +165,7 @@ class PCCWorker:
         allowed = torch.from_numpy(bits.view(np.bool_)).to(row.device)
         return row.masked_fill(~allowed, -torch.inf).argmax().item()
 
-    def _pcc_publish(self, request, frontier, *, defer_frontier=False):
+    def _pcc_publish(self, request, frontier, *, defer_frontier=False, images=()):
         if frontier.dtype != torch.float32 or frontier.shape != (1, VOCAB_SIZE):
             raise ValueError("Invalid consumed frontier")
         tables = self._pcc_manager.get_block_ids(request.request_id)
@@ -180,7 +181,7 @@ class PCCWorker:
         else:
             raw = frontier.numpy().tobytes()
         owner = ResidentKVSnapshot.take(self._pcc_manager, request)
-        self._pcc_images[handle] = _Image(owner, tables, frontier)
+        self._pcc_images[handle] = _Image(owner, tables, frontier, images)
         self._pcc_frontier_exports += int(raw is not None)
         return {
             "handle": handle,
@@ -191,9 +192,12 @@ class PCCWorker:
         }
 
     @torch.inference_mode()
-    def pcc_consume(self, parent, ids, defer_frontier=False):
+    def pcc_consume(
+        self, parent, ids, defer_frontier=False, additions=(), payloads=None
+    ):
         image = None if parent is None else self._pcc_images[parent]
         prefix = () if image is None else image.pages.prefix
+        images = (image.images if image else ()) + tuple(additions)
         if (
             not ids
             or any(type(t) is not int or not 0 <= t < VOCAB_SIZE for t in ids)
@@ -202,18 +206,22 @@ class PCCWorker:
             raise ValueError("Invalid PCC input tokens or capacity")
         params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=1)
         req_id = uuid4().hex
-        request = Request(req_id, list(prefix or ids), params, pooling_params=None)
+        prompt = [*prefix, *ids] if additions else list(prefix or ids)
+        features = self._pcc_features([*prefix, *ids], images) if images else []
+        request = Request(req_id, prompt, params, pooling_params=None)
         request.num_computed_tokens = len(prefix)
         manager = self._pcc_manager
         chunks = []
 
-        def step(history, tokens, copies=None):
+        def step(history, tokens, copies=None, *, prefill=False):
             pos = request.num_computed_tokens
             schedule = new_schedule(
                 history,
                 params,
                 manager.get_block_ids(req_id),
-                seed=tokens[0] if pos else None,
+                seed=None if prefill or not pos else tokens[0],
+                computed=pos,
+                features=features,
                 zero_ids=manager.take_new_block_ids(),
                 request_id=req_id,
             )
@@ -234,10 +242,37 @@ class PCCWorker:
                 raise MemoryError("Insufficient pages for PCC input")
             zero_private_pages(self._pcc_views, blocks.get_block_ids())
 
+        cached = []
         try:
+            if additions:
+                from context_time_travel.vision_embeddings import parse_sve
+
+                from .image import embedding_matrix
+
+                runner = self.model_runner
+                for added in additions:
+                    key = added["sha256"]
+                    if key in cached:
+                        continue
+                    value = parse_sve(
+                        payloads[key],
+                        expected_sha256=key,
+                        expected_width=runner.model_config.hf_text_config.hidden_size,
+                    )
+                    matrix = embedding_matrix(value, added)
+                    runner.encoder_cache.encoder_outputs[key] = matrix.to(
+                        runner.device, runner.model_config.dtype
+                    )
+                    cached.append(key)
             if image is None:
                 allocate(len(ids))
                 frontier = step(list(ids), ids)
+            elif additions:
+                with image.pages.writable_fork(request, len(ids)) as copies:
+                    zero_private_pages(
+                        self._pcc_views, manager.get_block_ids(req_id), image.tables
+                    )
+                    frontier = step(prompt, ids, copies, prefill=True)
             else:
                 for i, token in enumerate(ids):
                     history = list(request.all_token_ids)
@@ -253,18 +288,23 @@ class PCCWorker:
                     else:
                         allocate(1)
                         frontier = step(history, [token])
-            result = self._pcc_publish(request, frontier, defer_frontier=defer_frontier)
+            result = self._pcc_publish(
+                request, frontier, defer_frontier=defer_frontier, images=images
+            )
             result["chunks"] = chunks
             return result
         finally:
+            for key in cached:
+                self.model_runner.encoder_cache.free_encoder_cache(key)
             manager.free(request)
             finished = SchedulerOutput.make_empty()
             finished.finished_req_ids = {req_id}
             self.model_runner.finish_requests(finished)
 
     @torch.inference_mode()
-    def pcc_save(self, handle, path, execution_id):
+    def pcc_save(self, handle, path, execution_id, input_digest=None):
         image = self._pcc_images[handle]
+        self._pcc_check_input_digest(input_digest)
         tables = logical_tables(image.tables)
         state = snapshot(
             self._pcc_views, page_rows(self._pcc_views, image.tables, tables)
@@ -278,18 +318,28 @@ class PCCWorker:
                 "profile": self._pcc_profile,
                 "execution_id": execution_id,
                 "prefix": list(image.pages.prefix),
+                **(
+                    {"inputs_sha256": input_digest, "images": list(image.images)}
+                    if input_digest
+                    else {}
+                ),
                 "block_ids": tables,
                 "tensors": {k: digest(v) for k, v in state.items()},
             },
         )
 
     @torch.inference_mode()
-    def pcc_load(self, path, history, frontier_sha256, execution_id):
+    def pcc_load(
+        self, path, history, frontier_sha256, execution_id, input_digest=None, images=()
+    ):
+        self._pcc_check_input_digest(input_digest)
         manifest, state = read_state(Path(path))
         if (
             manifest.get("profile") != self._pcc_profile
             or manifest.get("execution_id") != execution_id
             or manifest.get("prefix") != history
+            or manifest.get("inputs_sha256") != input_digest
+            or manifest.get("images", []) != list(images)
             or digest(state["frontier"]) != frontier_sha256
         ):
             raise ValueError(
@@ -306,6 +356,7 @@ class PCCWorker:
             or not frontier.isfinite().all()
         ):
             raise ValueError("Invalid PCC checkpoint frontier")
+        self._pcc_features(history, images)
         saved_tables = manifest["block_ids"]
         validate_page_state(
             self._pcc_views, page_rows(self._pcc_views, saved_tables), state
@@ -321,6 +372,31 @@ class PCCWorker:
             rows = page_rows(self._pcc_views, live, manifest["block_ids"])
             restore(self._pcc_views, rows, state)
             request.num_computed_tokens = len(history)
-            return self._pcc_publish(request, state["frontier"])
+            return self._pcc_publish(request, state["frontier"], images=tuple(images))
         finally:
             manager.free(request)
+
+    def _pcc_check_input_digest(self, digest):
+        mm = self.model_runner.model_config.multimodal_config
+        if mm is None or mm.language_model_only:
+            if digest is not None:
+                raise ValueError("Image history requires an image-enabled PCC worker")
+        elif (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+        ):
+            raise ValueError("An image-enabled checkpoint requires a history digest")
+
+    def _pcc_features(self, prefix, images):
+        if not images:
+            return []
+        from .image import image_feature
+
+        config = self.model_runner.model_config
+        if (
+            config.multimodal_config is None
+            or config.multimodal_config.language_model_only
+        ):
+            raise ValueError("Image input requires an image-enabled PCC worker")
+        return [image_feature(prefix, image, config.hf_config) for image in images]

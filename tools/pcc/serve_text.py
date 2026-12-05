@@ -12,7 +12,12 @@ from pathlib import Path
 from context_time_travel.coordinator import ContextCoordinator
 from context_time_travel.pools import PoolConfig
 from serve.cow_adapter import CowAdapter
-from serve.cow_http import make_server, model_text_adapter
+from serve.cow_http import (
+    make_server,
+    model_text_components,
+    vision_preparer_from_config,
+)
+from serve.cow_text_adapter import CowTextAdapter
 from serve.cow_workspace import CowWorkspace
 
 from vllm.entrypoints.common.startup import cli_env_setup
@@ -28,6 +33,9 @@ def main():
     parser.add_argument("--capacity", type=int, required=True)
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--grammar-store", type=Path)
+    parser.add_argument(
+        "--vision-config", type=Path, help="PCC retained-image encoder configuration"
+    )
     parser.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"))
     parser.add_argument("--trust-remote-code", action="store_true")
     args = parser.parse_args()
@@ -45,11 +53,14 @@ def main():
 
     profile = {}
 
-    def factory(gpu):
+    def load(gpu):
         if gpu != 0:
             raise ValueError("The vLLM text worker requires logical device zero")
         backend = PCCBackend(
-            args.model, args.capacity, trust_remote_code=args.trust_remote_code
+            args.model,
+            args.capacity,
+            trust_remote_code=args.trust_remote_code,
+            images=args.vision_config is not None,
         )
         try:
             model = PCCBranchingModel(args.store, backend, backend.profile)
@@ -60,24 +71,39 @@ def main():
             raise
 
     with ExitStack() as stack:
-        coordinator = ContextCoordinator(args.store, PoolConfig(), factory)
-        stack.callback(coordinator.close)
-        coordinator.ready()
+        first = load(0)
+        stack.callback(first.backend.close)
+        initial = [first]
+
+        def factory(gpu):
+            return initial.pop() if initial and gpu == 0 else load(gpu)
+
         identity = {
             k: profile[k] for k in ("model_contract_id", "execution_profile_id")
         }
-        adapter = CowAdapter(coordinator)
         template = (
             {"reasoning_effort": args.reasoning_effort}
             if args.reasoning_effort
             else None
         )
-        text = model_text_adapter(
-            adapter,
+        components = model_text_components(
             args.model,
             template,
             model_contract_id=identity["model_contract_id"],
+            mixed_inputs=args.vision_config is not None,
         )
+        preparer = None
+        if args.vision_config is not None:
+            preparer = vision_preparer_from_config(
+                first.store, components["mixed_renderer"], profile, args.vision_config
+            )
+        coordinator = ContextCoordinator(
+            args.store, PoolConfig(), factory, input_preparer=preparer
+        )
+        stack.callback(coordinator.close)
+        coordinator.ready()
+        adapter = CowAdapter(coordinator)
+        text = CowTextAdapter(adapter, **components, vision_preparer=preparer)
         workspace = CowWorkspace(
             coordinator.store,
             text.tokenizer,

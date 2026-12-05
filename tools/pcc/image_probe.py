@@ -6,37 +6,8 @@ from pathlib import Path
 
 import torch
 
-from vllm.multimodal.inputs import (
-    MultiModalBatchedField,
-    MultiModalFeatureSpec,
-    MultiModalFieldElem,
-    MultiModalKwargsItem,
-    PlaceholderRange,
-)
-
-
-def image_feature(prefix, image, config):
-    start, h, w = (image[k] for k in ("offset", "height", "width"))
-    if any(type(x) is not int for x in (start, h, w)) or min(h, w) <= 0:
-        raise ValueError("Invalid retained image geometry")
-    stop = start + h * w
-    if not 0 < start < stop < len(prefix) or (
-        prefix[start - 1] != config.vision_start_token_id
-        or prefix[stop] != config.vision_end_token_id
-        or any(t != config.image_token_id for t in prefix[start:stop])
-    ):
-        raise ValueError("Image grid differs from the canonical placeholders")
-    merge = config.vision_config.spatial_merge_size
-    grid = MultiModalFieldElem(
-        data=torch.tensor([1, h * merge, w * merge]),
-        field=MultiModalBatchedField(keep_on_cpu=True),
-    )
-    return MultiModalFeatureSpec(
-        data=MultiModalKwargsItem(image_grid_thw=grid),
-        modality="image",
-        identifier=image["sha256"],
-        mm_position=PlaceholderRange(offset=start, length=h * w),
-    )
+from vllm.entrypoints.pcc.image import embedding_matrix
+from vllm.entrypoints.pcc.image import image_feature as image_feature
 
 
 def image_embeddings(path, image, hidden_size, max_rows):
@@ -48,11 +19,7 @@ def image_embeddings(path, image, hidden_size, max_rows):
         expected_width=hidden_size,
         max_rows=max_rows,
     )
-    if (bound.grid_height, bound.grid_width) != (image["height"], image["width"]):
-        raise ValueError("Retained image grid differs from its binding")
-    return torch.frombuffer(bytearray(bound.data), dtype=torch.float32).reshape(
-        bound.rows, bound.width
-    )
+    return embedding_matrix(bound, image)
 
 
 def hf_positions(prefix, image, config):

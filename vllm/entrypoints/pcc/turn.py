@@ -30,12 +30,16 @@ class NativeTurn:
         self.request: Request | None = None
         self.pins = ExitStack()
         self.first_copies: list[KVCacheBlockCopy] | None = None
+        self.images: tuple = ()
+        self.features: list = []
 
     def begin(self, parent, first, allowed):
         if self.request is not None:
             raise RuntimeError("A native turn is already active")
         image = self.worker._pcc_images[parent]
         prefix = list(image.pages.prefix)
+        self.images = image.images
+        self.features = self.worker._pcc_features(prefix, self.images)
         if len(prefix) >= self.worker._pcc_manager.max_model_len:
             raise ValueError("Turn exceeds the model capacity")
         params = SamplingParams(
@@ -68,6 +72,8 @@ class NativeTurn:
         sched = self.worker._pcc_scheduler
         runner = self.worker.model_runner
         output = sched.schedule()
+        for new in output.scheduled_new_reqs:
+            new.mm_features = self.features
         if output.num_scheduled_tokens != {req.request_id: 1}:
             raise RuntimeError("Turn scheduling diverged from the consumed boundary")
         # The model runner applies COW copies after its own zeroing pass.
@@ -119,6 +125,7 @@ class NativeTurn:
                 seed=history[-1],
                 zero_ids=self.worker._pcc_manager.take_new_block_ids(),
                 request_id=req.request_id,
+                features=self.features,
             )
             schedule.kv_cache_block_copies = self.first_copies
             frontier, record = run_step(self.worker.model_runner, schedule, pos)
@@ -126,7 +133,7 @@ class NativeTurn:
             if record["forward_ids"] != history[-1:]:
                 raise RuntimeError("Native turn sealed a different token")
             req.num_computed_tokens += 1
-            return self.worker._pcc_publish(req, frontier)
+            return self.worker._pcc_publish(req, frontier, images=self.images)
         finally:
             self.drop()
 
@@ -135,6 +142,8 @@ class NativeTurn:
         if req is None:
             return
         self.request = None
+        self.images = ()
+        self.features = []
         self.pins.close()
         sched = self.worker._pcc_scheduler
         if req.request_id in sched.requests:

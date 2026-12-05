@@ -207,23 +207,31 @@ def run_step(runner, schedule, expected_position, *, keep_logits_on_device=False
 
 
 def new_schedule(
-    prefix, params, tables, seed=None, zero_ids=None, request_id=REQUEST_ID
+    prefix,
+    params,
+    tables,
+    seed=None,
+    zero_ids=None,
+    request_id=REQUEST_ID,
+    *,
+    computed=0,
+    features=(),
 ):
     schedule = SchedulerOutput.make_empty()
     schedule.scheduled_new_reqs = [
         NewRequestData(
             req_id=request_id,
             prompt_token_ids=prefix,
-            mm_features=[],
+            mm_features=list(features),
             sampling_params=params,
             pooling_params=None,
             block_ids=tables,
-            num_computed_tokens=0 if seed is None else len(prefix),
+            num_computed_tokens=computed if seed is None else len(prefix),
             lora_request=None,
             prefill_token_ids=prefix if seed is None else prefix + [seed],
         )
     ]
-    count = len(prefix) if seed is None else 1
+    count = len(prefix) - computed if seed is None else 1
     schedule.num_scheduled_tokens = {request_id: count}
     schedule.total_num_scheduled_tokens = count
     schedule.new_block_ids_to_zero = zero_ids
