@@ -8,11 +8,13 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+import numpy as np
 import torch
 
 from vllm import SamplingParams
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.request import Request, RequestStatus
+from vllm.v1.worker.gpu.sample.logit_bias import MAX_NUM_ALLOWED_TOKEN_IDS
 
 from .state import new_schedule, run_step, zero_private_pages
 
@@ -22,6 +24,21 @@ if TYPE_CHECKING:
     from .worker import PCCWorker
 
 
+def turn_sampling(runner, request_id, capacity, allowed):
+    mask = None
+    if allowed is not None and len(allowed) > MAX_NUM_ALLOWED_TOKEN_IDS:
+        bits = np.zeros(((runner.vocab_size + 31) // 32) * 32, dtype=np.uint8)
+        bits[np.asarray(allowed)] = 1
+        packed = np.packbits(bits, bitorder="little").view(np.int32)
+        mask = GrammarOutput(
+            [request_id], np.tile(packed, (runner.decode_query_len, 1))
+        )
+        allowed = None
+    return SamplingParams(
+        temperature=0, ignore_eos=True, allowed_token_ids=allowed, max_tokens=capacity
+    ), mask
+
+
 class NativeTurn:
     """One scheduler request owned by the current backend lease."""
 
@@ -29,6 +46,7 @@ class NativeTurn:
         self.worker = worker
         self.request: Request | None = None
         self.pins = ExitStack()
+        self.sampling_mask: GrammarOutput | None = None
         self.first_copies: list[KVCacheBlockCopy] | None = None
         self.images: tuple = ()
         self.features: list = []
@@ -42,13 +60,14 @@ class NativeTurn:
         self.features = self.worker._pcc_features(prefix, self.images)
         if len(prefix) >= self.worker._pcc_manager.max_model_len:
             raise ValueError("Turn exceeds the model capacity")
-        params = SamplingParams(
-            temperature=0,
-            ignore_eos=True,
-            allowed_token_ids=allowed,
-            max_tokens=self.worker._pcc_manager.max_model_len,
+        request_id = uuid4().hex
+        params, self.sampling_mask = turn_sampling(
+            self.worker.model_runner,
+            request_id,
+            self.worker._pcc_manager.max_model_len,
+            allowed,
         )
-        req = Request(uuid4().hex, prefix, params, None, resumable=True)
+        req = Request(request_id, prefix, params, None, resumable=True)
         req.append_output_token_ids(first)
         req.num_computed_tokens = len(prefix)
         self.request = req
@@ -83,7 +102,9 @@ class NativeTurn:
                 zero_private_pages(self.worker._pcc_views, groups)
         result = runner.execute_model(output)
         if result is None:
-            result = runner.sample_tokens(sched.get_grammar_bitmask(output))
+            result = runner.sample_tokens(
+                self.sampling_mask or sched.get_grammar_bitmask(output)
+            )
         if hasattr(result, "get_output"):
             result = result.get_output()
         self.pins.close()
@@ -142,6 +163,7 @@ class NativeTurn:
         if req is None:
             return
         self.request = None
+        self.sampling_mask = None
         self.images = ()
         self.features = []
         self.pins.close()

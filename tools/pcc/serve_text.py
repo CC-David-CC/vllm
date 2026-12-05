@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import signal
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from context_time_travel.coordinator import ContextCoordinator
@@ -25,12 +25,13 @@ from vllm.entrypoints.pcc.backend import PCCBackend
 from vllm.entrypoints.pcc.model import PCCBranchingModel
 
 
-def main():
-    cli_env_setup()
+def server_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--store", type=Path, required=True)
     parser.add_argument("--capacity", type=int, required=True)
+    parser.add_argument("--prefill-chunk", type=int)
+    parser.add_argument("--resident-cache-bytes", type=int, default=4 * 1024**3)
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--grammar-store", type=Path)
     parser.add_argument(
@@ -42,19 +43,11 @@ def main():
     parser.add_argument("--kv-cache-dtype", choices=("auto", "nvfp4"))
     parser.add_argument("--indexer-kv-dtype", choices=("auto", "fp8"))
     parser.add_argument("--trust-remote-code", action="store_true")
-    args = parser.parse_args()
-    key = os.environ.get("PCC_API_KEY")
-    if not key:
-        parser.error("Set PCC_API_KEY for authenticated text access")
-    if args.grammar_store is not None:
-        from importlib.metadata import version
+    return parser
 
-        from context_time_travel.grammar_first import LLGUIDANCE_VERSION
 
-        if version("llguidance") != LLGUIDANCE_VERSION:
-            parser.error(f"--grammar-store requires llguidance=={LLGUIDANCE_VERSION}")
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
-
+@contextmanager
+def open_server(args, key):
     profile = {}
 
     def load(gpu):
@@ -69,6 +62,8 @@ def main():
             mtp_depth=args.mtp_depth,
             kv_cache_dtype=args.kv_cache_dtype,
             indexer_kv_dtype=args.indexer_kv_dtype,
+            prefill_chunk=args.prefill_chunk,
+            resident_cache_bytes=args.resident_cache_bytes,
         )
         try:
             model = PCCBranchingModel(args.store, backend, backend.profile)
@@ -143,6 +138,26 @@ def main():
         )
         server.daemon_threads = False
         stack.callback(server.server_close)
+        yield server, identity, first
+
+
+def main():
+    cli_env_setup()
+    parser = server_parser()
+    args = parser.parse_args()
+    key = os.environ.get("PCC_API_KEY")
+    if not key:
+        parser.error("Set PCC_API_KEY for authenticated text access")
+    if args.grammar_store is not None:
+        from importlib.metadata import version
+
+        from context_time_travel.grammar_first import LLGUIDANCE_VERSION
+
+        if version("llguidance") != LLGUIDANCE_VERSION:
+            parser.error(f"--grammar-store requires llguidance=={LLGUIDANCE_VERSION}")
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+
+    with open_server(args, key) as (server, identity, _):
         print(
             json.dumps(dict(event="ready", address=server.server_address, **identity)),
             flush=True,

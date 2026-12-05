@@ -7,12 +7,12 @@ from uuid import uuid4
 
 import torch
 
-from vllm import SamplingParams
-from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.output import CachedRequestData, GrammarOutput, SchedulerOutput
 from vllm.v1.request import Request
 
 from .checkpoint import VOCAB_SIZE
 from .state import new_schedule, zero_private_pages
+from .turn import turn_sampling
 
 
 @dataclass(frozen=True)
@@ -90,6 +90,7 @@ class SpeculativeTurn:
     def __init__(self, worker):
         self.worker = worker
         self.request: Request | None = None
+        self.sampling_mask: GrammarOutput | None = None
         self.hidden: torch.Tensor | None = None
         self.sampled = []
         self.draft_width = 0
@@ -108,13 +109,11 @@ class SpeculativeTurn:
         capacity = worker._pcc_manager.max_model_len
         if boundary is None or len(prefix) >= capacity:
             raise ValueError("Invalid MTP source or turn exceeds capacity")
-        params = SamplingParams(
-            temperature=0,
-            ignore_eos=True,
-            allowed_token_ids=allowed,
-            max_tokens=capacity,
+        request_id = uuid4().hex
+        params, self.sampling_mask = turn_sampling(
+            worker.model_runner, request_id, capacity, allowed
         )
-        req = Request(uuid4().hex, prefix[: boundary.prompt_length], params, None)
+        req = Request(request_id, prefix[: boundary.prompt_length], params, None)
         req.append_output_token_ids(prefix[boundary.prompt_length :] + [first])
         req.num_computed_tokens = self.start = len(prefix)
         self.request = req
@@ -183,7 +182,7 @@ class SpeculativeTurn:
         if batch.req_ids != [req_id] or batch.num_tokens != count:
             raise RuntimeError("MTP target batch differs from its verification window")
         self.hidden = state.hidden_states[batch.logits_indices]
-        result = runner.sample_tokens(None)
+        result = runner.sample_tokens(self.sampling_mask)
         if hasattr(result, "get_output"):
             result = result.get_output()
         (self.sampled,) = result.sampled_token_ids
@@ -281,6 +280,7 @@ class SpeculativeTurn:
             done.finished_req_ids = {req.request_id}
             self.worker.model_runner.finish_requests(done)
         self.request = None
+        self.sampling_mask = None
         self.hidden = None
         self.sampled = []
         self.draft_width = 0

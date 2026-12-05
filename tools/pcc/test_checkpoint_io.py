@@ -7,6 +7,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from vllm.entrypoints.pcc import state as page_state
 from vllm.entrypoints.pcc.checkpoint import CHECKPOINT_VERSION, canonical_json, digest
 from vllm.entrypoints.pcc.state import (
     atomic_save,
@@ -19,6 +20,23 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
 )
+
+
+def test_bounded_transfers_preserve_page_order_and_skip_unowned_pages(monkeypatch):
+    monkeypatch.setattr(page_state, "_PAGE_TRANSFER_BYTES", 8)
+    data = torch.arange(36, dtype=torch.uint8).reshape(9, 4)
+    views = CanonicalKVCaches(
+        [CanonicalKVCacheTensor(data, 4)], [[CanonicalKVCacheRef(0, 4)]]
+    )
+    captured = page_state.snapshot(views, {0: [4, 7, 3, 5, 1]})
+    expected = data[[4, 7, 3, 5, 1]].clone()
+    assert torch.equal(captured["page_0"], expected)
+    assert digest(captured["page_0"]) == sha256(expected.numpy().tobytes()).hexdigest()
+    data.fill_(254)
+    captured["frontier"] = torch.zeros(1)
+    page_state.restore(views, {0: [2, 8, 5, 7, 3]}, captured)
+    assert torch.equal(data[[2, 8, 5, 7, 3]], expected)
+    assert torch.all(data[[0, 1, 4, 6]] == 254)
 
 
 def test_repeated_serialization_has_one_content_address(tmp_path):

@@ -16,7 +16,7 @@ def canonical_json(value):
 
 
 def digest(tensor):
-    return sha256(tensor.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+    return sha256(tensor.contiguous().view(torch.uint8).numpy()).hexdigest()
 
 
 def sha256_file(path):

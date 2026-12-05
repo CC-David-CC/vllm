@@ -23,6 +23,7 @@ from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from .checkpoint import VOCAB_SIZE, canonical_json, digest, read_manifest, sha256_file
 
 REQUEST_ID = "pcc-exact-probe"
+_PAGE_TRANSFER_BYTES = 64 * 1024**2
 
 
 class CacheViews(OffloadingConnectorWorker):
@@ -131,12 +132,24 @@ def page_rows(views, tables, saved_tables=None):
     }
 
 
+def _transfer_batches(tensor, blocks):
+    pages = max(1, _PAGE_TRANSFER_BYTES // tensor[0].nbytes)
+    for start in range(0, len(blocks), pages):
+        batch = slice(start, start + pages)
+        ids = torch.tensor(blocks[batch], device=tensor.device)
+        yield batch, ids
+
+
 def snapshot(views, rows):
     state = {}
     for index, blocks in rows.items():
         tensor = views.tensors[index].tensor
-        ids = torch.tensor(blocks, device=tensor.device)
-        state[f"page_{index}"] = tensor.index_select(0, ids).cpu().contiguous()
+        saved = torch.empty(
+            (len(blocks), tensor.shape[1]), dtype=tensor.dtype, device="cpu"
+        )
+        for batch, ids in _transfer_batches(tensor, blocks):
+            saved[batch].copy_(tensor.index_select(0, ids))
+        state[f"page_{index}"] = saved
     return state
 
 
@@ -173,11 +186,18 @@ def restore(views, rows, state):
     validate_page_state(views, rows, state)
     for index, blocks in rows.items():
         tensor = views.tensors[index].tensor
-        ids = torch.tensor(blocks, device=tensor.device)
-        tensor.index_copy_(0, ids, state[f"page_{index}"].to(tensor.device))
+        for batch, ids in _transfer_batches(tensor, blocks):
+            tensor.index_copy_(0, ids, state[f"page_{index}"][batch].to(tensor.device))
 
 
-def run_step(runner, schedule, expected_position, *, keep_logits_on_device=False):
+def run_step(
+    runner,
+    schedule,
+    expected_position,
+    *,
+    keep_logits_on_device=False,
+    partial_prefill=False,
+):
     runner.execute_model(schedule)
     state = runner.execute_model_state
     batch = state.input_batch
@@ -187,23 +207,27 @@ def run_step(runner, schedule, expected_position, *, keep_logits_on_device=False
     assert positions == list(
         range(expected_position, expected_position + batch.num_tokens)
     )
-    logits = runner.model_state.compute_sample_logits(
-        state.hidden_states[batch.logits_indices]
-    ).float()
-    if not keep_logits_on_device:
-        logits = logits.cpu().contiguous()
-    if logits.shape != (1, VOCAB_SIZE) or not torch.isfinite(logits).all():
-        raise ValueError("Invalid Qwen4 full-logit frontier")
+    record = {"forward_positions": positions, "forward_ids": token_ids}
+    logits = None
+    if not partial_prefill:
+        logits = runner.model_state.compute_sample_logits(
+            state.hidden_states[batch.logits_indices]
+        ).float()
+        if not keep_logits_on_device:
+            logits = logits.cpu().contiguous()
+            record["logit_sha256"] = digest(logits)
+        if logits.shape != (1, VOCAB_SIZE) or not torch.isfinite(logits).all():
+            raise ValueError("Invalid Qwen4 full-logit frontier")
     output = runner.sample_tokens(None)
     if hasattr(output, "get_output"):
         output = output.get_output()
-    ((sampled,),) = output.sampled_token_ids
-    return logits, {
-        "forward_positions": positions,
-        "forward_ids": token_ids,
-        "sampled": sampled,
-        **({} if keep_logits_on_device else {"logit_sha256": digest(logits)}),
-    }
+    (sampled,) = output.sampled_token_ids
+    if partial_prefill:
+        if sampled:
+            raise RuntimeError("Partial vLLM prefill emitted an output token")
+    else:
+        (record["sampled"],) = sampled
+    return logits, record
 
 
 def new_schedule(
