@@ -851,6 +851,7 @@ class Qwen4ExpForCausalLM(
             "_input_mix_padding",
         ],
     }
+    embedding_modules = {"lm_head": "output_embeddings"}
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={"model.language_model.": "model."}
     )

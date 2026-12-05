@@ -416,6 +416,43 @@ def test_lm_head_exempt_from_dedup(default_vllm_config, dist_init, dummy_model):
     assert "lm_head" in manager.modules
 
 
+def test_lm_head_only_warmup(default_vllm_config, dist_init, dummy_model):
+    manager = LoRAModelManager(
+        dummy_model,
+        1,
+        1,
+        1,
+        LoRAConfig(
+            max_lora_rank=8, lora_dtype=DEFAULT_DTYPE, target_modules=["lm_head"]
+        ),
+        torch.device(DEVICES[0]),
+        default_vllm_config,
+    )
+    head = manager.modules["lm_head"]
+    dummy = manager.create_dummy_lora(1, 8, dummy_model.embedding_modules)
+    assert set(dummy.loras) == {"lm_head"}
+    factors = dummy.loras["lm_head"]
+    assert factors.lora_a.shape == head.lora_a_stacked[0, 0].shape
+    assert factors.lora_b.shape == head.lora_b_stacked[0, 0].shape
+    assert manager.add_adapter(dummy)
+
+
+def test_lm_head_only_generation(vllm_runner):
+    model = "vllm/tiny-random-LlamaForCausalLM"
+    options = dict(enforce_eager=True, max_model_len=32, max_num_seqs=1)
+    prompts = ["The sky is"]
+    with vllm_runner(model, **options) as base:
+        expected = base.generate_greedy_logprobs(prompts, 2, 5)
+    with vllm_runner(
+        model,
+        enable_lora=True,
+        lora_target_modules=["lm_head"],
+        max_lora_rank=8,
+        **options,
+    ) as head:
+        assert head.generate_greedy_logprobs(prompts, 2, 5) == expected
+
+
 def test_skip_unsupported_matched_modules(default_vllm_config, dist_init, dummy_model):
     class UnsupportedContainer(nn.Module):
         def __init__(self):
@@ -585,10 +622,9 @@ def test_dummy_3d_moe_lora_is_sized_by_global_experts(ep_size):
             self.global_num_experts = global_experts
 
     manager = _bare_manager()
-    manager.model = nn.ModuleDict({"experts": FusedMoE3DWithLoRA()})
+    manager.register_module("experts", FusedMoE3DWithLoRA())
     manager.supported_lora_modules = ["experts"]
     manager._match_target_modules = lambda name: True
-    manager._get_punica_wrapper = lambda name: object()
     dummy = manager.create_dummy_lora(1, rank, EMBEDDING_MODULES)
 
     assert dummy.loras["experts"].lora_a.shape[0] == rank * global_experts
